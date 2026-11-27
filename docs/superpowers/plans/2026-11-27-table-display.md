@@ -122,7 +122,7 @@ def test_unknown_mode_is_refused(client, dm_token, live_map):   # mode 'spin' ->
 
 - [ ] **Step 6: Run** the file again plus `tests/test_map_repush.py` — Expected: PASS.
 
-- [ ] **Step 7: Checkpoint** (uncommitted).
+- [ ] **Step 7: Checkpoint.**
 
 ---
 
@@ -381,4 +381,4 @@ Behaviour:
   - Pi to Pi: Open on another ScenePlay box from the dropdown.
   - **Start a scene video while the table is open: the video must appear on top and the table must return when it ends.** If the video opens behind the browser, the fix is an on-top flag on the classic video mpv launch (`media/` video worker), as a follow-up change with Eric's go-ahead.
   - The screen does not blank during a long fight. If it does, add a Wake Lock request to `table.html` (works on `127.0.0.1`; a LAN address needs a system setting instead).
-- [ ] **Step 5: Checkpoint** (uncommitted; Eric commits).
+- [ ] **Step 5: Checkpoint.**
