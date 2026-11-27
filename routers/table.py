@@ -161,6 +161,15 @@ def table_state(t: str = ''):
     fog = obs._fog_rects(effects)
     visible = [tk for tk in tokens if not obs._hidden_by_fog(tk, fog)]
     view = get_view()
+    from models.ttrpg import tblBattleMapFloorplans
+    fp = tblBattleMapFloorplans.query.filter_by(map_id=bm.map_id).first()
+    doors, fp_key = {}, None
+    if fp:
+        from ttrpg.floorplan import player_2d_view
+        shown = {d.get('id') for d in player_2d_view(json.loads(fp.json_data), fog)['doors']}
+        doors = {k: v for k, v in obs._map_door_states(bm.map_id).items() if k in shown}
+        raw = json.dumps([bm.map_id, fp.version, sorted(tuple(r) for r in fog)])
+        fp_key = hashlib.sha256(raw.encode()).hexdigest()[:16]
     out = {
         'live': True,
         'map_id': bm.map_id,
@@ -171,7 +180,8 @@ def table_state(t: str = ''):
         'effects': [e for e in effects if e.get('shape') != 'cloud'],
         'fog': [{'x1': r[0], 'y1': r[1], 'x2': r[2], 'y2': r[3]} for r in fog],
         'floorplan_version': obs._map_floorplan_version(bm.map_id),
-        'doors': obs._map_door_states(bm.map_id),
+        'floorplan_key': fp_key,
+        'doors': doors,
         'collapse': _collapse_state(bm),
         'view': view,
     }
@@ -189,13 +199,15 @@ def table_floorplan(t: str = '', map_id: int = 0):
     from models.ttrpg import tblBattleMapFloorplans
     from ttrpg.floorplan import player_2d_view
     import routers.obs as obs
+    none = {'ok': True, 'version': None, 'floorplan': None}
+    bm = _active_map()
+    # Only the live map's plan is ever served: the others are unrevealed.
+    if bm is None or not bm.bg_image or bm.map_id != map_id:
+        return none
     fp = tblBattleMapFloorplans.query.filter_by(map_id=map_id).first()
     if not fp:
-        return {'ok': True, 'version': None, 'floorplan': None}
-    bm = _active_map()
-    fog = []
-    if bm is not None and bm.map_id == map_id:
-        _, effects = obs._map_payload(bm)
-        fog = obs._fog_rects(effects)
+        return none
+    _, effects = obs._map_payload(bm)
+    fog = obs._fog_rects(effects)
     return {'ok': True, 'version': fp.version,
             'floorplan': player_2d_view(json.loads(fp.json_data), fog)}

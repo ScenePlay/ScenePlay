@@ -7,7 +7,7 @@ import routers.obs as obs
 import routers.table as table
 from conftest import auth
 from core.db import db
-from sql import appsettingGet
+from sql import appsettingGet, appsettingSet
 
 
 def _mk_map(map_id, session_id, name, active):
@@ -31,8 +31,10 @@ def live_map(client):
     db.session.commit()
     bm = _mk_map(9101, 9101, 'live', True)
     table._view = None
+    appsettingSet('table_view', '')
     yield bm
     db.session.rollback()
+    appsettingSet('table_view', '')
     tblBattleMaps.query.filter(tblBattleMaps.map_id.in_([9101, 9102])).delete(synchronize_session=False)
     tblSessions.query.filter_by(session_id=9101).delete(synchronize_session=False)
     for sid, st in prior:
@@ -244,6 +246,88 @@ def test_floorplan_route_filters(client, live_map_with_plan):
     assert len(r['floorplan']['walls']) == 1
     none = client.get(f'/ttrpg/table/floorplan?t={table.table_token()}&map_id=1').json()
     assert none == {'ok': True, 'version': None, 'floorplan': None}
+
+
+@pytest.fixture()
+def plan_env(live_map, other_map):
+    """Helpers to put plans, doors and fog on the live (9101) / other (9102) maps."""
+    from models.ttrpg import tblBattleMapDoors, tblBattleMapEffects, tblBattleMapFloorplans
+
+    def put_plan(map_id, plan, version=1, doors=()):
+        tblBattleMapFloorplans.query.filter_by(map_id=map_id).delete()
+        tblBattleMapDoors.query.filter_by(map_id=map_id).delete()
+        db.session.add(tblBattleMapFloorplans(map_id=map_id, json_data=json.dumps(plan), version=version,
+                                              updated_at='2026-01-01 00:00:00'))
+        for key in doors:
+            db.session.add(tblBattleMapDoors(map_id=map_id, door_key=key, is_open=1,
+                                             updated_at='2026-01-01 00:00:00'))
+        db.session.commit()
+
+    def put_fog(map_id, anchor_x, anchor_y, size_ft=10):
+        db.session.add(tblBattleMapEffects(map_id=map_id, shape='cloud', anchor_x=anchor_x,
+                                           anchor_y=anchor_y, size_ft=size_ft,
+                                           created_at='2026-01-01 00:00:00'))
+        db.session.commit()
+
+    yield type('Env', (), {'plan': staticmethod(put_plan), 'fog': staticmethod(put_fog)})
+    db.session.rollback()
+    for m in (tblBattleMapDoors, tblBattleMapEffects, tblBattleMapFloorplans):
+        m.query.filter(m.map_id.in_([9101, 9102])).delete(synchronize_session=False)
+    db.session.commit()
+
+
+def _fp(client, map_id):
+    return client.get(f'/ttrpg/table/floorplan?t={table.table_token()}&map_id={map_id}').json()
+
+
+PLAN2 = {'walls': [{'x1': 0, 'y1': 5, 'x2': 8, 'y2': 5, 'show': True}], 'doors': [], 'props': []}
+
+
+def test_floorplan_of_a_non_active_map_is_not_served(client, plan_env):
+    plan_env.plan(9102, PLAN2, version=4)
+    assert _fp(client, 9102) == {'ok': True, 'version': None, 'floorplan': None}
+
+
+def test_floorplan_route_applies_fog(client, plan_env):
+    plan_env.plan(9101, PLAN2)
+    plan_env.fog(9101, 2, 4, size_ft=10)    # covers x 2..4, y 4..6
+    walls = _fp(client, 9101)['floorplan']['walls']
+    assert [(w['x1'], w['x2']) for w in walls] == [(0, 2), (4, 8)]
+
+
+def test_floorplan_key_tracks_map_version_and_fog(client, plan_env):
+    plan_env.plan(9101, PLAN2, version=1)
+    plan_env.plan(9102, PLAN2, version=1)
+    k1 = _state(client).json()['floorplan_key']
+    assert k1 and _state(client).json()['floorplan_key'] == k1
+    plan_env.fog(9101, 2, 4)
+    k_fog = _state(client).json()['floorplan_key']
+    assert k_fog != k1
+    plan_env.plan(9101, PLAN2, version=2)
+    assert _state(client).json()['floorplan_key'] != k_fog
+    from models.ttrpg import tblBattleMaps
+    tblBattleMaps.query.update({'is_active': 0})
+    tblBattleMaps.query.filter_by(map_id=9102).update({'is_active': 1})
+    db.session.commit()
+    plan_env.plan(9101, PLAN2, version=1)
+    k_other = _state(client).json()['floorplan_key']
+    assert k_other != k1       # same version, no fog on either, different map
+
+
+def test_floorplan_key_is_none_without_a_plan(client, live_map):
+    assert _state(client).json()['floorplan_key'] is None
+
+
+def test_state_doors_list_only_what_the_player_view_shows(client, plan_env):
+    plan = {'walls': [], 'show_walls_2d': True, 'props': [],
+            'doors': [{'id': 'front', 'x1': 0, 'y1': 1, 'x2': 1, 'y2': 1},
+                      {'id': 'secret', 'x1': 3, 'y1': 5, 'x2': 4, 'y2': 5}]}
+    plan_env.plan(9101, plan, doors=('front', 'secret'))
+    assert set(_state(client).json()['doors']) == {'front', 'secret'}
+    plan_env.fog(9101, 2, 4)                   # covers 'secret' completely
+    assert set(_state(client).json()['doors']) == {'front'}
+    plan_env.plan(9101, {**plan, 'show_walls_2d': False}, doors=('front', 'secret'))
+    assert _state(client).json()['doors'] == {}
 
 
 def test_state_and_floorplan_need_the_token(client):

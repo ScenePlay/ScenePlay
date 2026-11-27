@@ -32,9 +32,46 @@ def test_never_sends_zones_or_lights():
     assert set(out) == {'walls', 'doors', 'props'}
 
 
-def test_piece_partly_in_fog_is_kept():
-    plan = {'walls': [{'x1': 5, 'y1': 7, 'x2': 8, 'y2': 7, 'show': True}]}
-    assert len(player_2d_view(plan, FOG)['walls']) == 1
+def _wall(x1, y1, x2, y2, **kw):
+    return {'walls': [{'x1': x1, 'y1': y1, 'x2': x2, 'y2': y2, 'show': True, **kw}]}
+
+
+def _pts(out):
+    return [(w['x1'], w['y1'], w['x2'], w['y2']) for w in out['walls']]
+
+
+def test_wall_partly_in_fog_is_clipped():
+    assert _pts(player_2d_view(_wall(5, 7, 8, 7), FOG)) == [(5, 7, 6, 7)]
+
+
+def test_wall_under_two_touching_rects_is_clipped_by_the_union():
+    fog = [(2, 4, 4, 6), (4, 4, 6, 6)]
+    assert _pts(player_2d_view(_wall(0, 5, 10, 5), fog)) == [(0, 5, 2, 5), (6, 5, 10, 5)]
+    assert _pts(player_2d_view(_wall(2, 5, 6, 5), fog)) == []
+
+
+def test_wall_through_the_middle_of_a_rect_is_split():
+    assert _pts(player_2d_view(_wall(0, 5, 10, 5), [(4, 4, 6, 6)])) == [(0, 5, 4, 5), (6, 5, 10, 5)]
+
+
+def test_diagonal_wall_is_clipped():
+    assert _pts(player_2d_view(_wall(0, 0, 4, 4), [(1, 1, 3, 3)])) == [(0, 0, 1, 1), (3, 3, 4, 4)]
+
+
+def test_wall_touching_a_corner_is_not_clipped():
+    assert _pts(player_2d_view(_wall(0, 0, 4, 4), [(4, 0, 6, 2)])) == [(0, 0, 4, 4)]
+
+
+def test_clipped_door_piece_keeps_its_id():
+    plan = {'show_walls_2d': True, 'doors': [{'id': 'd9', 'x1': 5, 'y1': 7, 'x2': 8, 'y2': 7}]}
+    d = player_2d_view(plan, FOG)['doors']
+    assert [(x['id'], x['x1'], x['x2']) for x in d] == [('d9', 5, 6)]
+
+
+def test_no_fog_returns_segments_unchanged():
+    plan = {**PLAN, 'show_walls_2d': True}
+    out = player_2d_view(plan, [])
+    assert out['walls'] == PLAN['walls'] and out['doors'] == PLAN['doors']
 
 
 def test_empty_or_missing_plan():

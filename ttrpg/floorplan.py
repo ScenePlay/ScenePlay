@@ -747,22 +747,66 @@ def floorplan_layout_text(clean):
     return '\n'.join(lines)
 
 
+def _clip_segment(seg, fog):
+    """Pieces of a wall/door segment lying outside the union of all fog rects.
+    Each piece keeps the segment's other keys; sub-0.01-cell pieces are dropped."""
+    x1, y1, x2, y2 = seg['x1'], seg['y1'], seg['x2'], seg['y2']
+    dx, dy = x2 - x1, y2 - y1
+    length = (dx * dx + dy * dy) ** 0.5
+    spans = []
+    for a, b, c, d in fog:
+        lo, hi = 0.0, 1.0
+        for p, dp, mn, mx in ((x1, dx, a, c), (y1, dy, b, d)):
+            if dp == 0:
+                if not mn <= p <= mx:
+                    lo, hi = 1.0, 0.0
+                    break
+            else:
+                ta, tb = (mn - p) / dp, (mx - p) / dp
+                lo, hi = max(lo, min(ta, tb)), min(hi, max(ta, tb))
+        if hi > lo and (hi - lo) * length >= 1e-9 or (length == 0 and hi >= lo):
+            spans.append((lo, hi))
+    if not spans:
+        return [dict(seg)]
+    spans.sort()
+    merged = [list(spans[0])]
+    for lo, hi in spans[1:]:
+        if lo <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], hi)
+        else:
+            merged.append([lo, hi])
+    keep, t = [], 0.0
+    for lo, hi in merged:
+        keep.append((t, lo))
+        t = hi
+    keep.append((t, 1.0))
+    out = []
+    for t0, t1 in keep:
+        if (t1 - t0) * length < 0.01:
+            continue
+        piece = dict(seg)
+        piece.update(x1=round(x1 + dx * t0, 6), y1=round(y1 + dy * t0, 6),
+                     x2=round(x1 + dx * t1, 6), y2=round(y1 + dy * t1, 6))
+        out.append(piece)
+    return out
+
+
 def player_2d_view(plan, fog):
     """The part of a floor plan the table screen may draw: walls, doors and
     props only, honouring the 2D visibility switches (mirrors _fpvSync in
-    map.js) and dropping pieces lying wholly inside fog (x1, y1, x2, y2 rects)."""
+    map.js). Walls and doors are clipped against the union of all fog rects
+    (x1, y1, x2, y2 in cells); props inside any fog rect are dropped."""
     plan = plan or {}
-
-    def inside(x, y):
-        return any(a <= x <= c and b <= y <= d for a, b, c, d in fog)
-
-    def seg_fogged(w):
-        return any(a <= w['x1'] <= c and b <= w['y1'] <= d
-                   and a <= w['x2'] <= c and b <= w['y2'] <= d for a, b, c, d in fog)
-
     all_walls = bool(plan.get('show_walls_2d'))
-    walls = [w for w in plan.get('walls') or [] if (all_walls or w.get('show')) and not seg_fogged(w)]
-    doors = [d for d in plan.get('doors') or [] if all_walls and not seg_fogged(d)]
-    props = [p for p in plan.get('props') or []
-             if plan.get('show_props_2d') and not inside(p['x'], p['y'])]
+    walls, doors = [], []
+    for w in plan.get('walls') or []:
+        if all_walls or w.get('show'):
+            walls.extend(_clip_segment(w, fog))
+    if all_walls:
+        for d in plan.get('doors') or []:
+            doors.extend(_clip_segment(d, fog))
+    props = []
+    if plan.get('show_props_2d'):
+        props = [p for p in plan.get('props') or []
+                 if not any(a <= p['x'] <= c and b <= p['y'] <= d for a, b, c, d in fog)]
     return {'walls': walls, 'doors': doors, 'props': props}
