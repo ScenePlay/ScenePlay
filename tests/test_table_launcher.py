@@ -113,3 +113,17 @@ def test_refused_without_a_browser(launcher, monkeypatch):
     r = td.open_display('http://x')
     assert r == {'ok': False, 'error': 'Chromium is not installed on this machine.'}
     assert not made
+
+
+def test_close_after_the_window_exited_still_signals_the_group(launcher, monkeypatch):
+    made, _ = launcher
+    sent = []
+    monkeypatch.setattr(td.os, 'killpg', lambda pid, sig: sent.append((pid, sig)))
+    td.open_display('http://x/a')
+    made[0].code = 0
+    td.close_display()
+    assert sent == [(made[0].pid, td.signal.SIGTERM)]
+    monkeypatch.setattr(td.os, 'killpg', lambda pid, sig: (_ for _ in ()).throw(ProcessLookupError()))
+    td.open_display('http://x/b')
+    made[1].code = 0
+    assert td.close_display() == {'ok': True}

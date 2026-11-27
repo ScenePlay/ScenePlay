@@ -345,3 +345,197 @@ def test_follow_is_strictly_true(client, dm_token, live_map):
     body = {'map_id': live_map.map_id, 'mode': 'rect', 'x1': 2, 'y1': 2, 'x2': 6, 'y2': 6, 'follow': 'false'}
     assert client.post('/ttrpg/table/view', json=body, headers=auth(dm_token)).status_code == 200
     assert json.loads(appsettingGet('table_view'))['x1'] == 2
+
+
+# --- open / close here or on another box ---
+
+import requests as _requests
+
+import core.config as _config
+from integrations import table_display as _td
+
+
+class _Resp:
+    def __init__(self, status=200, body=None):
+        self.status_code = status
+        self._body = {'ok': True} if body is None else body
+
+    def json(self):
+        return self._body
+
+
+@pytest.fixture()
+def launcher_stub(monkeypatch):
+    calls = {'open': [], 'close': 0}
+    state = {'open': False}
+
+    def op(url):
+        calls['open'].append(url)
+        state['open'] = True
+        return {'ok': True, 'pid': 1}
+
+    def cl():
+        calls['close'] += 1
+        state['open'] = False
+        return {'ok': True}
+
+    monkeypatch.setattr(_td, 'open_display', op)
+    monkeypatch.setattr(_td, 'close_display', cl)
+    monkeypatch.setattr(_td, 'status', lambda: {'open': state['open'], 'url': None})
+    monkeypatch.setattr(_config, 'INTEGRATIONS', True)
+    table._open_on = None
+    calls['state'] = state
+    yield calls
+    table._open_on = None
+
+
+@pytest.fixture()
+def remote_box(client, monkeypatch):
+    from models.serverIP import tblserversip as IP
+    from models.serverRole import tblserverrole as Role
+    role = Role(ID=9901, name='Remote', active=1, orderBy=99)
+    db.session.add(role)
+    db.session.add(IP(ServerIP_ID=9901, serverName='Table Pi', ipAddress='192.168.9.50', ports='8086',
+                      active=1, serverroleid=9901))
+    db.session.add(IP(ServerIP_ID=9902, serverName='', ipAddress='192.168.9.51', ports='8086',
+                      active=1, serverroleid=9901))
+    db.session.add(IP(ServerIP_ID=9903, serverName='Off', ipAddress='192.168.9.52', ports='8086',
+                      active=0, serverroleid=9901))
+    db.session.commit()
+    posts = []
+    box = {'resp': _Resp(), 'exc': None, 'posts': posts}
+
+    def post(url, json=None, timeout=None):
+        posts.append((url, json, timeout))
+        if box['exc']:
+            raise box['exc']
+        return box['resp']
+
+    monkeypatch.setattr(_requests, 'post', post)
+    yield box
+    db.session.rollback()
+    IP.query.filter(IP.ServerIP_ID.in_([9901, 9902, 9903])).delete(synchronize_session=False)
+    Role.query.filter_by(ID=9901).delete(synchronize_session=False)
+    db.session.commit()
+
+
+def _post(client, path, body, token=None):
+    headers = {'Content-Type': 'application/json'}
+    if token:
+        headers.update(auth(token))
+    return client.post(path, content=json.dumps(body), headers=headers)
+
+
+def test_displays_lists_this_machine_and_active_remotes(client, dm_token, remote_box, launcher_stub):
+    body = client.get('/ttrpg/table/displays', headers=auth(dm_token)).json()
+    assert body['open_on'] is None
+    assert body['displays'] == [{'id': 'local', 'label': 'This machine'},
+                                {'id': '192.168.9.50', 'label': 'Table Pi'},
+                                {'id': '192.168.9.51', 'label': '192.168.9.51'}]
+
+
+def test_open_and_close_need_a_dm(client, player_token, launcher_stub):
+    assert client.get('/ttrpg/table/displays', headers=auth(player_token)).status_code == 403
+    for act in ('open', 'close'):
+        assert _post(client, f'/ttrpg/table/display/{act}', {'target': 'local'}, player_token).status_code == 403
+        assert _post(client, f'/ttrpg/table/display/{act}', {'target': 'local'}).status_code in (401, 403)
+    assert launcher_stub['open'] == [] and launcher_stub['close'] == 0
+
+
+def test_open_local_passes_the_loopback_url(client, dm_token, launcher_stub):
+    r = _post(client, '/ttrpg/table/display/open', {'target': 'local'}, dm_token)
+    assert r.json() == {'ok': True, 'open_on': 'local'}
+    assert launcher_stub['open'] == [f'http://127.0.0.1:{_config.PORT}/ttrpg/table?t={table.table_token()}']
+    r = _post(client, '/ttrpg/table/display/close', {'target': 'local'}, dm_token)
+    assert r.json() == {'ok': True, 'open_on': None}
+    assert launcher_stub['close'] == 1
+
+
+def test_open_on_a_remote_posts_port_and_token_with_a_4s_timeout(client, dm_token, remote_box, launcher_stub):
+    r = _post(client, '/ttrpg/table/display/open', {'target': '192.168.9.50'}, dm_token)
+    assert r.json() == {'ok': True, 'open_on': '192.168.9.50'}
+    assert remote_box['posts'] == [(f'http://192.168.9.50:{_config.PORT}/ttrpg/table/display/receive',
+                                    {'action': 'open', 'port': _config.PORT, 'token': table.table_token()}, 4)]
+    assert launcher_stub['open'] == []
+    body = client.get('/ttrpg/table/displays', headers=auth(dm_token)).json()
+    assert body['open_on'] == '192.168.9.50'
+    _post(client, '/ttrpg/table/display/close', {'target': '192.168.9.50'}, dm_token)
+    assert remote_box['posts'][-1][1]['action'] == 'close'
+
+
+def test_open_on_an_unlisted_ip_is_refused(client, dm_token, remote_box, launcher_stub):
+    for t in ('10.1.2.3', '192.168.9.52', '', None):
+        assert _post(client, '/ttrpg/table/display/open', {'target': t}, dm_token).status_code == 400
+    assert remote_box['posts'] == []
+
+
+@pytest.mark.parametrize('exc', [_requests.ConnectionError('x'), _requests.Timeout('x')])
+def test_remote_that_does_not_answer_gives_a_clear_message(client, dm_token, remote_box, launcher_stub, exc):
+    remote_box['exc'] = exc
+    r = _post(client, '/ttrpg/table/display/open', {'target': '192.168.9.50'}, dm_token)
+    assert r.status_code == 502
+    assert 'Table Pi did not answer. Is it switched on?' in r.text
+    assert table._open_on is None
+
+
+def test_remote_on_an_old_version_gives_a_clear_message(client, dm_token, remote_box, launcher_stub):
+    remote_box['resp'] = _Resp(404, {})
+    r = _post(client, '/ttrpg/table/display/open', {'target': '192.168.9.50'}, dm_token)
+    assert r.status_code == 502
+    assert 'Table Pi runs an older ScenePlay without the table display.' in r.text
+
+
+def test_remote_launcher_refusal_passes_its_text(client, dm_token, remote_box, launcher_stub):
+    remote_box['resp'] = _Resp(200, {'ok': False, 'error': 'Chromium is not installed on this machine.'})
+    r = _post(client, '/ttrpg/table/display/open', {'target': '192.168.9.50'}, dm_token)
+    assert r.status_code == 502 and 'Chromium is not installed' in r.text
+
+
+def test_receive_builds_the_url_from_the_callers_address(client, launcher_stub):
+    r = _post(client, '/ttrpg/table/display/receive', {'action': 'open', 'port': 8086, 'token': 'a' * 32})
+    assert r.json() == {'ok': True, 'pid': 1}
+    assert launcher_stub['open'] == ['http://testclient:8086/ttrpg/table?t=' + 'a' * 32]
+
+
+def test_receive_close(client, launcher_stub):
+    r = _post(client, '/ttrpg/table/display/receive', {'action': 'close', 'port': 8086, 'token': 'a' * 32})
+    assert r.json() == {'ok': True} and launcher_stub['close'] == 1
+
+
+@pytest.mark.parametrize('token,port', [
+    ('zz', 8086), ('a' * 31 + '/', 8086), ('a' * 32 + '\n', 8086), ('A' * 32, 8086), (None, 8086),
+    ('a' * 32, 0), ('a' * 32, 65536), ('a' * 32, 'x'), ('a' * 32, True), ('a' * 32, 80.5),
+])
+def test_receive_rejects_a_bad_token_or_port(client, launcher_stub, token, port):
+    r = _post(client, '/ttrpg/table/display/receive', {'action': 'open', 'port': port, 'token': token})
+    assert r.status_code == 400
+    assert launcher_stub['open'] == []
+
+
+def test_receive_rejects_an_unknown_action(client, launcher_stub):
+    r = _post(client, '/ttrpg/table/display/receive', {'action': 'x', 'port': 8086, 'token': 'a' * 32})
+    assert r.status_code == 400
+
+
+def test_receive_ignores_any_url_field(client, launcher_stub):
+    _post(client, '/ttrpg/table/display/receive',
+          {'action': 'open', 'port': 8086, 'token': 'b' * 32, 'url': 'http://evil', 'host': 'evil'})
+    assert launcher_stub['open'] == ['http://testclient:8086/ttrpg/table?t=' + 'b' * 32]
+
+
+def test_local_open_then_closed_by_hand_reads_not_open(client, dm_token, launcher_stub):
+    _post(client, '/ttrpg/table/display/open', {'target': 'local'}, dm_token)
+    assert client.get('/ttrpg/table/displays', headers=auth(dm_token)).json()['open_on'] == 'local'
+    launcher_stub['state']['open'] = False
+    assert client.get('/ttrpg/table/displays', headers=auth(dm_token)).json()['open_on'] is None
+
+
+def test_remote_target_refused_on_a_dev_instance(client, dm_token, remote_box, launcher_stub, monkeypatch):
+    monkeypatch.setattr(_config, 'INTEGRATIONS', False)
+    r = _post(client, '/ttrpg/table/display/open', {'target': '192.168.9.50'}, dm_token)
+    assert r.status_code == 400 and 'Table display is off on a dev instance.' in r.text
+    assert remote_box['posts'] == []
+
+
+def test_live_state_carries_the_title(client, live_map):
+    assert 'title' in _state(client).json()
