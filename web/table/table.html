@@ -1,9 +1,417 @@
+<!-- The battle map on a screen at the table (projector / TV / spare laptop).
+
+     Standalone and chrome-free like the OBS map source: no login, no SPA, no
+     controls, no pointer. Served by routers/table.py at /ttrpg/table?t=<token>;
+     /view, /state and /floorplan are siblings of this path with the same token.
+
+     The DM steers it: /view (polled every 400 ms) says which part of the
+     active map to show, /state (every 2 s, and at once when the view changes)
+     carries the player-safe map. Everything players must not see is filtered
+     server-side, and the map is only drawn when the view and the state agree
+     on which map is live, so a map switch or a restart shows the title card
+     rather than a stale picture.
+
+     Optional ?rotate=90|180|270 for a projector mounted sideways or overhead. -->
 <!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ScenePlay table</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    cursor: none; overflow: hidden; background: #0c0d12;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    color: #f2efe6;
+  }
+  /* Sized and rotated from JS (W x H after rotation), centred in the window. */
+  #stage { position: absolute; left: 50%; top: 50%; overflow: hidden;
+           transform-origin: 50% 50%; }
+
+  /* Clip: the whole stage for whole / rect; the letterboxed map box in auto,
+     exactly like the OBS map's #map-box. Eased with the camera. */
+  #map-clip { position: absolute; inset: 0; overflow: hidden;
+              clip-path: inset(0px 0px 0px 0px);
+              transition: clip-path 1100ms cubic-bezier(.22,.61,.36,1), opacity .45s ease; }
+  #map-inner { position: absolute; left: 0; top: 0; transform-origin: 0 0;
+               transition: transform 1100ms cubic-bezier(.22,.61,.36,1); }
+  #map-bg, #map-video { position: absolute; inset: 0;
+              width: 100%; height: 100%; object-fit: fill; }
+  #grid { position: absolute; inset: 0; pointer-events: none; opacity: .3; }
+  #fp, #fx, #fog { position: absolute; inset: 0; pointer-events: none; overflow: visible; }
+
+  /* Token look: same as web/obs/map.html (drawTokens builds these). */
+  .token { position: absolute; transition: left .35s ease, top .35s ease; }
+  .token .disc {
+    width: 100%; height: 100%; border-radius: 50%;
+    background-size: cover; background-position: center;
+    border: 3px solid var(--ring, #4a9eff);
+    box-shadow: 0 3px 10px rgba(0,0,0,.6);
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 700; background-color: #23242c;
+  }
+  .token .disc { z-index: 1; }
+  .token .hp, .token .nm { z-index: 5; }
+  .token .hp { position: absolute; left: 10%; right: 10%; top: 100%;
+               margin-top: 3px; height: 5px; border-radius: 99px;
+               background: rgba(0,0,0,.6); overflow: hidden; }
+  .token .hp > i { display: block; height: 100%; }
+  .token .nm { position: absolute; top: 100%; left: 50%;
+               transform: translateX(-50%); margin-top: 10px;
+               padding: 1px 6px; background: rgba(8,9,13,.78);
+               border-radius: 4px; white-space: nowrap;
+               max-width: 200%; overflow: hidden; text-overflow: ellipsis;
+               text-shadow: 0 1px 3px #000; line-height: 1.25; }
+
+  /* Title card: same as web/obs/map.html. */
+  #title { position: absolute; inset: 0; display: flex;
+           align-items: center; justify-content: center; flex-direction: column;
+           gap: 14px; background: #0c0d12; }
+  #title-img, #title-vid { position: absolute; inset: 0; width: 100%;
+               height: 100%; object-fit: cover; }
+  #title-text { position: relative; text-align: center;
+                text-shadow: 0 3px 14px rgba(0,0,0,.9); }
+  #title-campaign { font-size: 4.2vw; font-weight: 800; color: #e8d7ac;
+                    letter-spacing: .02em; }
+  #title-session { font-size: 1.9vw; opacity: .82; margin-top: .4vw; }
+  .fade { transition: opacity .45s ease; }
+</style>
 </head>
-<body></body>
+<body>
+
+<div id="stage">
+  <div id="map-clip" style="opacity:0;">
+    <div id="map-inner">
+      <img id="map-bg" alt="">
+      <video id="map-video" muted loop playsinline style="display:none;"></video>
+      <svg id="grid"></svg>
+      <svg id="fp"></svg>
+      <svg id="fx"></svg>
+      <div id="tokens"></div>
+      <svg id="fog"></svg>
+    </div>
+  </div>
+  <div id="title" class="fade">
+    <img id="title-img" alt="" style="display:none;">
+    <video id="title-vid" muted loop autoplay playsinline style="display:none;"></video>
+    <div id="title-text">
+      <div id="title-campaign"></div>
+      <div id="title-session"></div>
+    </div>
+  </div>
+</div>
+
+<script src="/obs/map_draw.js"></script>
+<script>
+(function () {
+  const { svg, fitBox, drawGrid, drawEffects, drawFog, drawTokens, posSignature, frameFor } = SPMapDraw;
+
+  const Q = new URLSearchParams(location.search);
+  const ROTATE = [90, 180, 270].includes(Number(Q.get('rotate'))) ? Number(Q.get('rotate')) : 0;
+  const BASE = location.pathname.replace(/\/+$/, '');
+  const url = leaf => BASE + '/' + leaf + location.search;
+  const VIEW_URL = url('view'), STATE_URL = url('state'), FP_URL = url('floorplan');
+  const EASE = 'transform 1100ms cubic-bezier(.22,.61,.36,1)';
+
+  function el(id) { return document.getElementById(id); }
+
+  let view = null;        // newest view record (from /view or /state)
+  let state = null;       // newest /state payload
+  let seenSeq, seenMap;   // last view seq / map_id seen; compared with !== (seq can go backwards)
+
+  // ── stage size and rotation ─────────────────────────────────────────────────
+  let W = 0, H = 0;
+  function layoutStage() {
+    const sw = window.innerWidth, sh = window.innerHeight;
+    const side = ROTATE === 90 || ROTATE === 270;
+    W = side ? sh : sw; H = side ? sw : sh;
+    const st = el('stage');
+    st.style.width = W + 'px';
+    st.style.height = H + 'px';
+    st.style.transform = `translate(-50%, -50%) rotate(${ROTATE}deg)`;
+  }
+
+  // ── title card (as showTitle in web/obs/map.html) ───────────────────────────
+  let showing = 'title';
+  function showTitle(t) {
+    el('map-clip').style.opacity = '0';
+    el('title').style.display = 'flex';
+    el('title').style.opacity = '1';
+    const u = (t && t.image_url) || '';
+    const wantVid = /\.(mp4|webm)(\?|$)/i.test(u);
+    const img = el('title-img'), vid = el('title-vid');
+    const on = wantVid ? vid : img, off = wantVid ? img : vid;
+    off.removeAttribute('src'); off.style.display = 'none';
+    if (off === vid) { try { vid.pause(); } catch (e) {} }
+    if (u) {
+      if (on.getAttribute('src') !== u) {
+        on.src = u;
+        if (on === vid) vid.play().catch(() => {});
+      }
+      on.style.display = '';
+    } else { on.removeAttribute('src'); on.style.display = 'none'; }
+    el('title-campaign').textContent = (t && t.campaign) || '';
+    el('title-session').textContent = (t && t.session) || '';
+    if (showing !== 'title') {
+      showing = 'title';
+      // Nothing of the old map may linger in the page once it is hidden.
+      el('map-bg').removeAttribute('src');
+      const v = el('map-video'); try { v.pause(); } catch (e) {} v.removeAttribute('src');
+      ['grid', 'fp', 'fx', 'tokens', 'fog'].forEach(id => { el(id).innerHTML = ''; });
+      lastSig = ''; fpDrawn = '';
+    }
+  }
+
+  // ── background (hidden until the new art has loaded) ────────────────────────
+  function setBackground(d) {
+    const img = el('map-bg'), vid = el('map-video');
+    if (d.is_video) {
+      img.style.display = 'none'; img.removeAttribute('src');
+      vid.style.display = '';
+      if (vid.getAttribute('src') !== d.bg_url) {
+        vid.style.visibility = 'hidden';
+        vid.onloadeddata = () => { vid.style.visibility = ''; };
+        vid.src = d.bg_url; vid.play().catch(() => {});
+      }
+    } else {
+      vid.style.display = 'none';
+      if (vid.getAttribute('src')) { try { vid.pause(); } catch (e) {} vid.removeAttribute('src'); }
+      img.style.display = '';
+      if (img.getAttribute('src') !== d.bg_url) {
+        img.style.visibility = 'hidden';
+        img.onload = () => { img.style.visibility = ''; };
+        img.src = d.bg_url;
+      }
+    }
+  }
+
+  // ── floor plan layer (port of _fpvRender in battlemap/map.js) ───────────────
+  // Draws exactly what /floorplan sends: already filtered and clipped to fog.
+  let fpKey;              // floorplan_key the layer was fetched for (undefined = not synced)
+  let fpMap = null;       // map_id that key belongs to
+  let fpPlan = null;      // {walls, doors, props} or null
+  let fpRev = 0;          // bumped whenever fpPlan is replaced
+  let fpDrawn = '';       // signature of what is on screen
+
+  function setPlan(p) { fpPlan = p; fpRev++; }
+
+  function fpSync(d) {
+    if (d.floorplan_key === fpKey) return;
+    const key = d.floorplan_key, mapId = d.map_id;
+    if (mapId !== fpMap) setPlan(null);     // never show the last map's walls on this one
+    fpKey = key; fpMap = mapId;
+    if (key == null) { setPlan(null); return; }
+    fetch(FP_URL + '&map_id=' + encodeURIComponent(mapId), {cache: 'no-store'})
+      .then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })
+      .then(res => {
+        if (fpKey !== key) return;                      // a newer key won the race
+        setPlan((res && res.floorplan) || null);
+        if (showing === 'map') drawFloorplan();
+      })
+      .catch(() => { if (fpKey === key) fpKey = undefined; });   // retry on the next state
+  }
+
+  function drawFloorplan() {
+    const host = el('fp');
+    const doors = (state && state.doors) || {};
+    const sig = JSON.stringify([fpRev, doors, cell, cols, rows]);
+    if (sig === fpDrawn) return;
+    fpDrawn = sig;
+    host.innerHTML = '';
+    host.setAttribute('width', cell * cols);
+    host.setAttribute('height', cell * rows);
+    if (!fpPlan) return;
+    const C = cell, k = cell / 64;
+    const bar = (x1, y1, x2, y2, extra) => svg('line', Object.assign({
+      x1: x1 * C, y1: y1 * C, x2: x2 * C, y2: y2 * C, 'stroke-linecap': 'round'}, extra));
+    (fpPlan.walls || []).forEach(w => {
+      // dark under-stroke + light top-stroke so the bar reads on any art
+      host.appendChild(bar(w.x1, w.y1, w.x2, w.y2,
+        {stroke: '#14120e', 'stroke-width': 9 * k, 'stroke-opacity': 0.85}));
+      host.appendChild(bar(w.x1, w.y1, w.x2, w.y2,
+        {stroke: '#d8d2bf', 'stroke-width': 5 * k, 'stroke-opacity': 0.95}));
+    });
+    (fpPlan.doors || []).forEach(dr => {
+      const isOpen = doors[dr.id] !== undefined ? !!doors[dr.id] : !!dr.open;
+      host.appendChild(bar(dr.x1, dr.y1, dr.x2, dr.y2,
+        {stroke: '#14120e', 'stroke-width': 9 * k, 'stroke-opacity': 0.85}));
+      host.appendChild(bar(dr.x1, dr.y1, dr.x2, dr.y2,
+        {stroke: isOpen ? '#4caf50' : '#e6a23c', 'stroke-width': 5 * k,
+         'stroke-dasharray': isOpen ? `${5 * k} ${7 * k}` : 'none'}));
+    });
+    (fpPlan.props || []).forEach(pr => {
+      const s = 9 * (pr.scale || 1) * k;
+      const cx = pr.x * C, cy = pr.y * C;
+      const g = svg('g', {});
+      g.appendChild(svg('rect', {
+        x: cx - s, y: cy - s, width: s * 2, height: s * 2,
+        fill: '#a98d5f', 'fill-opacity': '0.85', stroke: '#3b3122',
+        'stroke-width': 1.5 * k, rx: 2 * k,
+        transform: `rotate(${pr.rot || 0} ${cx} ${cy})`,
+      }));
+      const label = svg('text', {
+        x: cx, y: cy + 3.5 * k, fill: '#20180d', 'font-size': 10 * k,
+        'font-weight': '700', 'text-anchor': 'middle',
+      });
+      label.textContent = String(pr.type || '').slice(0, 2);
+      g.appendChild(label);
+      host.appendChild(g);
+    });
+  }
+
+  // ── the map ─────────────────────────────────────────────────────────────────
+  let cell = 0, cols = 0, rows = 0;   // base layout: the whole map fitted to the stage
+  let lastSig = '';
+  let lastPosSig = '';
+  let lastMoveAt = 0;
+  const camState = { get lastMoveAt() { return lastMoveAt; } };   // frameFor's clock
+  let camCss = '';
+
+  function showMap(d, v) {
+    const fit = fitBox(d.cols, d.rows, W, H);
+    const fresh = showing !== 'map' || fit.cell !== cell || d.cols !== cols || d.rows !== rows;
+    cell = fit.cell; cols = d.cols; rows = d.rows;
+    showing = 'map';
+
+    const sig = JSON.stringify([d.map_id, d.bg_url, d.is_video, cell, d.tokens, d.effects, d.fog]);
+    if (sig !== lastSig) {
+      lastSig = sig;
+      const inner = el('map-inner');
+      inner.style.width = fit.w + 'px';
+      inner.style.height = fit.h + 'px';
+      setBackground(d);
+      drawGrid(el('grid'), cols, rows, cell);
+      drawEffects(el('fx'), d.effects, cell);
+      drawTokens(el('tokens'), d.tokens, cell);
+      drawFog(el('fog'), d.fog, cell);
+    }
+    fpSync(d);
+    drawFloorplan();
+
+    const ps = posSignature(d.tokens);
+    if (ps !== lastPosSig) { lastPosSig = ps; lastMoveAt = Date.now(); }
+
+    applyCamera(d, v, fresh);
+    if (fresh) {
+      el('title').style.opacity = '0';
+      el('title').style.display = 'none';
+      el('map-clip').style.opacity = '1';
+    }
+  }
+
+  // Pixels-per-cell camera on the sent rect: the whole rect visible with square
+  // cells, spare screen shows more map (never past its edges), a map smaller
+  // than the screen is centred.
+  function rectCamera(x1, y1, x2, y2) {
+    const c = Math.min(W / (x2 - x1), H / (y2 - y1));
+    let tx = W / 2 - c * (x1 + x2) / 2;
+    let ty = H / 2 - c * (y1 + y2) / 2;
+    tx = cols * c <= W ? (W - cols * c) / 2 : Math.min(0, Math.max(W - cols * c, tx));
+    ty = rows * c <= H ? (H - rows * c) / 2 : Math.min(0, Math.max(H - rows * c, ty));
+    return {x: tx, y: ty, s: c / cell};
+  }
+
+  function applyCamera(d, v, jump) {
+    let f, clip = 'inset(0px 0px 0px 0px)';
+    if (v.mode === 'rect') {
+      f = rectCamera(v.x1, v.y1, v.x2, v.y2);
+    } else if (v.mode === 'auto') {
+      // The OBS camera works inside the letterboxed map box; offset it to the box
+      // and clip to it, as the OBS map's #map-box does.
+      const fit = {cell, w: cell * cols, h: cell * rows};
+      const ox = (W - fit.w) / 2, oy = (H - fit.h) / 2;
+      const a = frameFor(d, fit, camState);
+      f = {x: ox + a.x, y: oy + a.y, s: a.s};
+      clip = `inset(${oy.toFixed(1)}px ${ox.toFixed(1)}px ${oy.toFixed(1)}px ${ox.toFixed(1)}px)`;
+    } else {
+      f = rectCamera(0, 0, cols, rows);     // whole
+    }
+    const css = `translate(${f.x.toFixed(1)}px, ${f.y.toFixed(1)}px) scale(${f.s.toFixed(4)})`;
+    const inner = el('map-inner'), mc = el('map-clip');
+    if (jump) {
+      // A new map or layout cuts straight to its frame instead of easing in from
+      // wherever the last one was.
+      inner.style.transition = 'none';
+      mc.style.transition = 'opacity .45s ease';
+    }
+    if (css !== camCss || jump) { camCss = css; inner.style.transform = css; }
+    if (mc.style.clipPath !== clip) mc.style.clipPath = clip;
+    if (jump) {
+      void inner.offsetWidth;                // commit the jump before easing again
+      inner.style.transition = EASE;
+      mc.style.transition = '';
+    }
+  }
+
+  // ── what to show ────────────────────────────────────────────────────────────
+  // The map is drawn only when the view and the state name the same live map;
+  // anything else (blank, a map switch in flight, no active map) is the title card.
+  function render() {
+    const d = state, v = view;
+    const live = d && d.live && v && v.mode !== 'blank' && v.map_id != null && v.map_id === d.map_id;
+    if (!live) { showTitle(d && d.title); return; }
+    showMap(d, v);
+  }
+
+  // Each request takes a ticket when it is SENT; a view is only taken from a
+  // reply sent after the one that gave the current view, so a slow /state reply
+  // can never put an older view back on screen (Follow sends several a second).
+  let ticket = 0, viewTicket = -1;
+  function takeView(v, t) {
+    if (!v || typeof v !== 'object' || !('seq' in v) || t < viewTicket) return false;
+    viewTicket = t;
+    const same = JSON.stringify(v) === JSON.stringify(view);
+    view = v;
+    const jumped = v.seq !== seenSeq || v.map_id !== seenMap;
+    seenSeq = v.seq; seenMap = v.map_id;
+    return {same, jumped};
+  }
+
+  // ── polling (failed fetches are dropped; the next tick retries) ────────────
+  function getJson(u) {
+    return fetch(u, {cache: 'no-store'}).then(r => { if (!r.ok) throw new Error(r.status); return r.json(); });
+  }
+
+  let stateBusy = false, stateAgain = false;
+  function pollState() {
+    if (stateBusy) { stateAgain = true; return; }
+    stateBusy = true;
+    const t = ticket++;
+    getJson(STATE_URL).then(d => {
+      if (!d || typeof d !== 'object') return;
+      state = d;
+      if (d.live && d.view) takeView(d.view, t);
+      render();
+    }).catch(() => {}).finally(() => {
+      stateBusy = false;
+      if (stateAgain) { stateAgain = false; pollState(); }
+    });
+  }
+
+  let viewBusy = false;
+  function pollView() {
+    if (viewBusy) return;
+    viewBusy = true;
+    const t = ticket++;
+    getJson(VIEW_URL).then(v => {
+      const r = takeView(v, t);
+      if (!r) return;
+      if (!r.same) render();
+      if (r.jumped) pollState();
+    }).catch(() => {}).finally(() => { viewBusy = false; });
+  }
+
+  layoutStage();
+  showTitle(null);
+  pollView();
+  pollState();
+  setInterval(pollView, 400);
+  setInterval(pollState, 2000);
+  // The auto camera eases back out on its own clock, with nothing changing.
+  setInterval(() => { if (showing === 'map' && view && view.mode === 'auto') render(); }, 1000);
+  window.addEventListener('resize', () => { layoutStage(); lastSig = ''; render(); });
+})();
+</script>
+</body>
 </html>
