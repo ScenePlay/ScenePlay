@@ -12,8 +12,9 @@
 
 ## Global Constraints
 
-- **Never commit, never push.** Commits are Eric's. Every "Checkpoint" step below means: run the named tests, leave the work uncommitted.
-- Always use the venv python: `.venv/bin/python -m pytest ...` from the repo root.
+- **Work happens in the git worktree on branch `worktree-table-display` (Eric approved this).** Every "Checkpoint" step means: run the named tests, then make ONE local commit for the task on this branch, as `SP_NO_BUMP=1 git commit ...` (the hook's own switch: keeps its secret guard, skips the version bump). **Never push, never touch `master`, never use `--no-verify`.** Run git as plain single commands from the worktree root (no `cd`, no `&&` chains, no heredocs around git). Merging is Eric's.
+- The worktree has no venv of its own. Use the main checkout's: `/mnt/Transfer/5FD1E1415AC80F29/dev/ScenePlay/.venv/bin/python -m pytest ...`, run from the worktree root. Wherever a step says `.venv/bin/python`, `make dev` or `make check`, use that interpreter (`make check` = `<python> -m ruff check .` then `<python> -m pytest tests/ -q`).
+- A dev instance for manual checks runs FROM THE WORKTREE on port **8088** against a **copy** of the database, never the live one: copy the live DB file (where `core/config.py` resolves `DB_PATH` in the main checkout `/mnt/Transfer/5FD1E1415AC80F29/dev/ScenePlay`) into your scratch directory and set `SP_DB_PATH`, `SP_PORT=8088`, `SP_WORKERS=0`, `SP_INTEGRATIONS=0`, `SP_DEV=1` (see `docs/DEV_SERVER.md`). Never restart, stop or reconfigure the live instance on :8086. Stop your dev instance when done.
 - No new DB columns, no Alembic revision. Persistent state goes in `tblAppSettings` through `appsettingGet` / `appsettingSet`.
 - Never edit `../ScenePlay_Flask_Media_Wrapper`. `web/app/views/ttrpg/battlemap/map.js` is generated from it: do not hand-edit `map.js`.
 - Nothing in `../ScenePlayRemote` changes. Do not put new files in `web/shared/` (it is copied to remote).
