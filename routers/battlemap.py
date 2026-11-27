@@ -4,6 +4,7 @@ battlemap:<id> SSE topic), token / effect CRUD, floorplans, doors, prompts
 and DM map notes. JSON paths under /ttrpg/battlemap keep their Flask shape;
 the old form+redirect endpoints answer {ok, message} instead."""
 import json
+import logging
 import os
 import shutil
 import uuid
@@ -29,6 +30,7 @@ from sql import appsettingGet
 from core.urls import static_url
 
 router = APIRouter(prefix='/ttrpg/battlemap')
+log = logging.getLogger(__name__)
 api = APIRouter(prefix='/api/v1/battlemap')
 
 UPLOAD_FOLDER = os.path.join(config.UPLOADS_DIR, 'battlemaps')
@@ -494,14 +496,25 @@ def map_reorder(map_id: int, form: dict = Depends(form_or_json), user=Depends(re
     return {'ok': True}
 
 
+def _clear_table_view(bm):
+    """A new live map starts the table on its title card. Only the active
+    session's maps count, and a failure here never stops the activation."""
+    try:
+        sess = tblSessions.query.filter_by(status='active').first()
+        if sess is not None and sess.session_id == bm.session_id:
+            import routers.table as table
+            table.clear_view()
+    except Exception:
+        log.warning('table display: could not clear the view on map activate', exc_info=True)
+
+
 @router.post('/{map_id}/activate')
 def map_activate(map_id: int, user=Depends(require_dm)):
     bm = tblBattleMaps.query.get_or_404(map_id)
     tblBattleMaps.query.filter_by(session_id=bm.session_id).update({'is_active': 0})
     bm.is_active = 1
     db.session.commit()
-    from routers.table import clear_view
-    clear_view()
+    _clear_table_view(bm)
     _push_map_state(bm)
     activation_ts = datetime.now(timezone.utc).isoformat()
     for t in bm.tokens:

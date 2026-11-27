@@ -1,5 +1,6 @@
 """Utilities page (routes/Utilities.py core): page data, the actions that used
 to be form submits, software update, backups, download queue, chimes."""
+import logging
 import os
 import subprocess
 import threading
@@ -22,6 +23,7 @@ from sql import (LIGHTS_OFF_ON_SCENE_END, appsettingGet, appsettingGetKeepMusicP
                  scan_missing_media)
 
 router = APIRouter(dependencies=[Depends(sceneplay_dm_gate)])
+log = logging.getLogger(__name__)
 open_router = APIRouter()
 
 
@@ -328,6 +330,16 @@ def backup_delete(data: dict = Depends(json_body)):
     return {'deleted': name}
 
 
+def _reset_table_view():
+    """A restored database must not bring back a table view: blank it (memory
+    and appsetting). Never fails the restore."""
+    try:
+        import routers.table as table
+        table.clear_view()
+    except Exception:
+        log.warning('table display: could not reset the view after a restore', exc_info=True)
+
+
 @router.post('/backup/import')
 def backup_import(request: Request, backupFile: UploadFile = File(None), user=Depends(get_current_user)):
     """Restore an uploaded archive. mode=replace swaps the whole database
@@ -352,6 +364,7 @@ def backup_import(request: Request, backupFile: UploadFile = File(None), user=De
         if mode == 'replace':
             summary = backup_restore.restore_replace(staged, include_uploads=include_uploads)
             db.engine.dispose()
+            _reset_table_view()
             msg = (f"Restored from {summary['from']} (backup of {summary['created_at']}): "
                    f"{summary['uploads_restored']} images, {summary.get('found_local', 0)} media files "
                    f"found already on this machine, {summary['requeued_downloads']} downloads "

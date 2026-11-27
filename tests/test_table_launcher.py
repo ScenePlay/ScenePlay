@@ -1,3 +1,5 @@
+import json
+import os
 import subprocess
 
 import pytest
@@ -24,15 +26,39 @@ class FakeProc:
         return 0
 
 
+class FakeClock:
+    """Stands in for the time module: sleep() only moves the clock."""
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, s):
+        self.now += s
+
+
 @pytest.fixture
-def launcher(monkeypatch):
+def procs(monkeypatch):
+    """A fake /proc: pid -> cmdline text; a missing pid has no process."""
+    table = {}
+    monkeypatch.setattr(td, '_read_cmdline', lambda pid: table.get(pid))
+    return table
+
+
+@pytest.fixture
+def launcher(monkeypatch, tmp_path, procs):
     td._proc = None
+    td._adopted = None
     td._url = None
+    monkeypatch.setattr(config, 'INSTANCE_DIR', str(tmp_path))
+    monkeypatch.setattr(td, 'time', FakeClock())
     made = []
 
     def popen(cmd, **kw):
         p = FakeProc(cmd, **kw)
         made.append(p)
+        procs[p.pid] = ' '.join(cmd)
         return p
 
     killed = []
@@ -45,6 +71,7 @@ def launcher(monkeypatch):
     monkeypatch.setattr(config, 'INTEGRATIONS', True)
     yield made, killed
     td._proc = None
+    td._adopted = None
     td._url = None
 
 
@@ -115,15 +142,132 @@ def test_refused_without_a_browser(launcher, monkeypatch):
     assert not made
 
 
-def test_close_after_the_window_exited_still_signals_the_group(launcher, monkeypatch):
+def test_close_after_the_window_exited_signals_the_group_only_if_still_ours(launcher, procs, monkeypatch):
     made, _ = launcher
     sent = []
     monkeypatch.setattr(td.os, 'killpg', lambda pid, sig: sent.append((pid, sig)))
     td.open_display('http://x/a')
-    made[0].code = 0
+    made[0].code = 0                 # leader exited, pid still shows our Chromium
     td.close_display()
     assert sent == [(made[0].pid, td.signal.SIGTERM)]
     monkeypatch.setattr(td.os, 'killpg', lambda pid, sig: (_ for _ in ()).throw(ProcessLookupError()))
     td.open_display('http://x/b')
     made[1].code = 0
     assert td.close_display() == {'ok': True}
+
+
+@pytest.mark.parametrize('cmdline', [None, '', '/usr/bin/mpv --input-ipc-server=/tmp/mpvsocket-music'])
+def test_no_signal_for_an_exited_leader_that_cannot_be_verified(launcher, procs, cmdline):
+    made, killed = launcher
+    td.open_display('http://x/a')
+    made[0].code = 0
+    if cmdline is None:
+        del procs[made[0].pid]       # gone
+    else:
+        procs[made[0].pid] = cmdline  # zombie (empty) or a recycled pid
+    assert td.close_display() == {'ok': True}
+    assert killed == []
+
+
+# --- surviving a ScenePlay restart (pidfile + /proc check) ---
+
+def _state_file():
+    return os.path.join(config.INSTANCE_DIR, 'table_display.json')
+
+
+def _ours_cmdline():
+    return ('/usr/lib/chromium/chromium --kiosk --app=http://x/a --user-data-dir='
+            + os.path.join(config.INSTANCE_DIR, 'table_display_profile') + ' --no-first-run')
+
+
+def _restart():
+    """What a ScenePlay restart loses: the module state, not the window."""
+    td._proc = None
+    td._adopted = None
+    td._url = None
+
+
+def test_open_writes_the_pidfile_and_close_removes_it(launcher):
+    made, _ = launcher
+    td.open_display('http://x/a')
+    with open(_state_file()) as f:
+        assert json.load(f) == {'pid': made[0].pid, 'url': 'http://x/a'}
+    td.close_display()
+    assert not os.path.exists(_state_file())
+
+
+def test_window_from_before_a_restart_is_adopted(launcher, procs):
+    with open(_state_file(), 'w') as f:
+        json.dump({'pid': 4242, 'url': 'http://192.168.9.60:8086/ttrpg/table?t=a'}, f)
+    procs[4242] = _ours_cmdline()
+    assert td.status() == {'open': True, 'url': 'http://192.168.9.60:8086/ttrpg/table?t=a'}
+    assert td._adopted == 4242 and td._proc is None
+
+
+@pytest.mark.parametrize('cmdline', [None, '/usr/bin/mpv --input-ipc-server=/tmp/mpvsocket-music',
+                                     '/usr/bin/chromium --user-data-dir=/home/someone/.config/chromium'])
+def test_stale_pidfile_is_ignored_and_deleted(launcher, procs, cmdline):
+    _, killed = launcher
+    with open(_state_file(), 'w') as f:
+        json.dump({'pid': 4242, 'url': 'http://x/a'}, f)
+    if cmdline is not None:
+        procs[4242] = cmdline
+    assert td.status() == {'open': False, 'url': None}
+    assert not os.path.exists(_state_file())
+    assert td.close_display() == {'ok': True}
+    assert killed == []
+
+
+def test_garbled_pidfile_is_deleted(launcher):
+    with open(_state_file(), 'w') as f:
+        f.write('{not json')
+    assert td.status() == {'open': False, 'url': None}
+    assert not os.path.exists(_state_file())
+
+
+def test_close_of_an_adopted_window_signals_its_group(launcher, procs, monkeypatch):
+    sent = []
+
+    def killpg(pid, sig):
+        sent.append((pid, sig))
+        procs.pop(pid, None)         # the window goes on SIGTERM
+
+    monkeypatch.setattr(td.os, 'killpg', killpg)
+    td.open_display('http://x/a')
+    pid = td._proc.pid
+    _restart()
+    assert td.close_display() == {'ok': True}
+    assert sent == [(pid, td.signal.SIGTERM)]
+    assert not os.path.exists(_state_file())
+    assert td.status() == {'open': False, 'url': None}
+
+
+def test_adopted_window_that_ignores_sigterm_gets_sigkill_after_3s(launcher, procs, monkeypatch):
+    sent = []
+    monkeypatch.setattr(td.os, 'killpg', lambda pid, sig: sent.append((pid, sig)))
+    td.open_display('http://x/a')
+    pid = td._proc.pid
+    _restart()
+    td.close_display()
+    assert sent == [(pid, td.signal.SIGTERM), (pid, td.signal.SIGKILL)]
+    assert td.time.now >= 3
+
+
+def test_second_open_after_a_restart_closes_the_adopted_window(launcher, procs):
+    made, killed = launcher
+    td.open_display('http://x/a')
+    _restart()
+    td.open_display('http://x/b')
+    assert killed[0] == made[0].pid
+    with open(_state_file()) as f:
+        assert json.load(f) == {'pid': made[1].pid, 'url': 'http://x/b'}
+
+
+def test_dev_instance_never_adopts_or_deletes_the_pidfile(launcher, procs, monkeypatch):
+    with open(_state_file(), 'w') as f:
+        json.dump({'pid': 4242, 'url': 'http://x/a'}, f)
+    procs[4242] = _ours_cmdline()
+    monkeypatch.setattr(config, 'INTEGRATIONS', False)
+    assert td.status() == {'open': False, 'url': None}
+    td.close_display()
+    assert os.path.exists(_state_file())

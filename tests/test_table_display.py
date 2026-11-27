@@ -60,6 +60,11 @@ def _read(client):
     return client.get(f'/ttrpg/table/view?t={table.table_token()}').json()
 
 
+def _show(map_id=9101):
+    """Put the table on the whole map (as a DM Send would), so /state is live."""
+    table.set_view(map_id, 'whole', None, persist=False)
+
+
 def test_page_and_view_need_the_token(client):
     assert client.get('/ttrpg/table').status_code == 403
     assert client.get('/ttrpg/table/view?t=wrong').status_code == 403
@@ -161,6 +166,7 @@ def live_map_with_fog(live_map, client):
     db.session.add(tblBattleMapEffects(map_id=9101, shape='cloud', anchor_x=2, anchor_y=2, size_ft=20,
                                        created_at='2026-01-01 00:00:00'))
     db.session.commit()
+    _show()
     yield live_map
     db.session.rollback()
     tblBattleMapTokens.query.filter_by(map_id=9101).delete()
@@ -177,6 +183,7 @@ def live_map_with_plan(live_map):
     db.session.add(tblBattleMapFloorplans(map_id=9101, json_data=json.dumps(plan), version=3,
                                           updated_at='2026-01-01 00:00:00'))
     db.session.commit()
+    _show()
     yield live_map
     db.session.rollback()
     tblBattleMapFloorplans.query.filter_by(map_id=9101).delete()
@@ -188,6 +195,7 @@ def live_map_mp4(live_map):
     from models.ttrpg import tblBattleMaps
     tblBattleMaps.query.filter_by(map_id=9101).update({'bg_image': 'clip.mp4'})
     db.session.commit()
+    _show()
     return live_map
 
 
@@ -217,6 +225,7 @@ def test_state_drops_tokens_inside_fog(client, live_map_with_fog):
 
 
 def test_state_has_no_obs_only_or_dm_fields(client, live_map):
+    _show()
     body = _state(client).json()
     for k in ('through', 'look_at', 'obs', 'roller_sig', 'zoom', 'three_d_ready'):
         assert k not in body
@@ -236,6 +245,7 @@ def test_auto_mode_adds_the_camera_fields(client, dm_token, live_map):
 def test_state_works_with_obs_disabled(client, live_map):
     from sql import appsettingSet
     appsettingSet('obs_enabled', '0')
+    _show()
     assert _state(client).json()['live'] is True
 
 
@@ -269,6 +279,7 @@ def plan_env(live_map, other_map):
                                            created_at='2026-01-01 00:00:00'))
         db.session.commit()
 
+    _show()
     yield type('Env', (), {'plan': staticmethod(put_plan), 'fog': staticmethod(put_fog)})
     db.session.rollback()
     for m in (tblBattleMapDoors, tblBattleMapEffects, tblBattleMapFloorplans):
@@ -309,12 +320,14 @@ def test_floorplan_key_tracks_map_version_and_fog(client, plan_env):
     tblBattleMaps.query.update({'is_active': 0})
     tblBattleMaps.query.filter_by(map_id=9102).update({'is_active': 1})
     db.session.commit()
+    _show(9102)
     plan_env.plan(9101, PLAN2, version=1)
     k_other = _state(client).json()['floorplan_key']
     assert k_other != k1       # same version, no fog on either, different map
 
 
 def test_floorplan_key_is_none_without_a_plan(client, live_map):
+    _show()
     assert _state(client).json()['floorplan_key'] is None
 
 
@@ -631,3 +644,172 @@ def test_live_state_carries_the_title(client, live_map):
     from models.ttrpg import tblSessions
     sess = tblSessions.query.filter_by(status='active').first()
     assert _state(client).json()['title'] == obs._title_payload(sess)
+
+
+# --- final fix wave ---
+
+@pytest.fixture()
+def second_session(live_map):
+    """Session 9102 (ended) holding map 9103, which is not the live session's."""
+    from models.ttrpg import tblBattleMaps, tblSessions
+    db.session.add(tblSessions(session_id=9102, title='Other night', status='ended',
+                               created_at='2026-01-01 00:00:00'))
+    db.session.commit()
+    bm = _mk_map(9103, 9102, 'elsewhere', False)
+    yield bm
+    db.session.rollback()
+    tblBattleMaps.query.filter_by(map_id=9103).delete(synchronize_session=False)
+    tblSessions.query.filter_by(session_id=9102).delete(synchronize_session=False)
+    db.session.commit()
+
+
+def test_activate_completes_when_clear_view_fails(client, dm_token, live_map, other_map, monkeypatch):
+    import routers.battlemap as battlemap
+    pushed = []
+
+    def boom():
+        raise RuntimeError('database is locked')
+
+    monkeypatch.setattr(table, 'clear_view', boom)
+    monkeypatch.setattr(battlemap, '_push_map_state', lambda bm: pushed.append(bm.map_id))
+    r = client.post(f'/ttrpg/battlemap/{other_map.map_id}/activate', headers=auth(dm_token))
+    assert r.status_code == 200, r.text
+    assert pushed == [other_map.map_id]
+
+
+def test_stored_view_with_a_bad_seq_loads_blank_and_send_still_works(client, dm_token, live_map):
+    appsettingSet('table_view', json.dumps({'map_id': 9101, 'mode': 'rect', 'x1': 1, 'y1': 1,
+                                            'x2': 5, 'y2': 4, 'seq': 'x'}))
+    table._view = None
+    v = table.get_view()
+    assert v['mode'] == 'blank' and v['seq'] == 0
+    assert _send(client, dm_token, live_map.map_id).status_code == 200
+    assert _read(client)['mode'] == 'rect' and _read(client)['seq'] == 1
+
+
+@pytest.mark.parametrize('bad', [{'map_id': 'nine', 'mode': 'whole', 'seq': 1},
+                                 {'map_id': 9101, 'mode': 'rect', 'x1': 'a', 'seq': 1},
+                                 {'map_id': None, 'mode': 'whole', 'seq': 1}])
+def test_stored_view_that_does_not_coerce_loads_blank(client, live_map, bad):
+    appsettingSet('table_view', json.dumps(bad))
+    table._view = None
+    assert table.get_view()['mode'] == 'blank'
+
+
+def test_activating_a_map_of_another_session_leaves_the_view(client, dm_token, live_map, second_session):
+    _send(client, dm_token, live_map.map_id)
+    before = _read(client)
+    r = client.post(f'/ttrpg/battlemap/{second_session.map_id}/activate', headers=auth(dm_token))
+    assert r.status_code == 200
+    assert _read(client) == before
+
+
+@pytest.fixture()
+def fog_with_effects(live_map_with_fog):
+    """Adds a labelled effect under the fog (3,3) and one in the open (8,1)."""
+    from models.ttrpg import tblBattleMapEffects
+    for x, y, label in ((3, 3, 'Hidden trap'), (8, 1, 'Fireball')):
+        db.session.add(tblBattleMapEffects(map_id=9101, shape='circle', label=label, anchor_x=x,
+                                           anchor_y=y, size_ft=10, created_at='2026-01-01 00:00:00'))
+    db.session.commit()
+    return live_map_with_fog
+
+
+def test_table_effects_drop_fogged_ones_and_every_label(client, fog_with_effects):
+    effects = _state(client).json()['effects']
+    assert [(e['anchor_x'], e['anchor_y']) for e in effects] == [(8, 1)]
+    assert 'label' not in effects[0]
+
+
+def test_obs_map_state_still_carries_effect_labels(client, fog_with_effects):
+    body = client.get(f'/ttrpg/obs/map/state?t={obs._map_token()}').json()
+    assert {e.get('label') for e in body['effects']} == {'Hidden trap', 'Fireball'}
+
+
+def test_blank_view_sends_nothing_about_the_map(client, dm_token, live_map):
+    body = _state(client).json()
+    assert body['live'] is False
+    assert 'title' in body and body['view']['mode'] == 'blank'
+    for k in ('tokens', 'bg_url', 'effects', 'fog', 'map_id', 'doors'):
+        assert k not in body
+    assert _send(client, dm_token, live_map.map_id, mode='whole', rect=None).status_code == 200
+    assert _state(client).json()['live'] is True
+    assert _send(client, dm_token, live_map.map_id, mode='blank', rect=None).status_code == 200
+    assert _state(client).json()['live'] is False
+
+
+def test_floorplan_is_empty_while_blank(client, dm_token, live_map_with_plan):
+    assert _fp(client, 9101)['version'] == 3
+    assert _send(client, dm_token, 9101, mode='blank', rect=None).status_code == 200
+    assert _fp(client, 9101) == {'ok': True, 'version': None, 'floorplan': None}
+
+
+def test_session_switch_away_and_back_never_brings_the_view_back(client, dm_token, live_map, second_session):
+    from models.ttrpg import tblSessions
+    _send(client, dm_token, live_map.map_id)
+    tblSessions.query.filter_by(session_id=9101).update({'status': 'ended'})
+    tblSessions.query.filter_by(session_id=9102).update({'status': 'active'})
+    db.session.commit()
+    assert table.get_view()['mode'] == 'blank'
+    assert json.loads(appsettingGet('table_view'))['mode'] == 'blank'
+    tblSessions.query.filter_by(session_id=9102).update({'status': 'ended'})
+    tblSessions.query.filter_by(session_id=9101).update({'status': 'active'})
+    db.session.commit()
+    assert table.get_view()['mode'] == 'blank'
+    table._view = None                          # and after a restart too
+    assert table.get_view()['mode'] == 'blank'
+
+
+def test_stale_view_that_cannot_be_written_reads_blank_and_retries(client, dm_token, live_map, other_map,
+                                                                   monkeypatch):
+    from models.ttrpg import tblBattleMaps
+    _send(client, dm_token, live_map.map_id)
+    tblBattleMaps.query.filter_by(map_id=9101).update({'is_active': 0})
+    tblBattleMaps.query.filter_by(map_id=9102).update({'is_active': 1})
+    db.session.commit()
+
+    def locked(*a):
+        raise RuntimeError('database is locked')
+
+    monkeypatch.setattr(table, 'appsettingSet', locked)
+    assert table.get_view()['mode'] == 'blank'
+    assert table._view['mode'] == 'rect'        # not cleared in memory only
+    monkeypatch.undo()
+    assert table.get_view()['mode'] == 'blank'
+    assert table._view['mode'] == 'blank'
+    assert json.loads(appsettingGet('table_view'))['mode'] == 'blank'
+
+
+def test_blank_view_reads_without_a_db_write(client, live_map, monkeypatch):
+    table.get_view()
+    monkeypatch.setattr(table, 'appsettingSet', lambda *a: pytest.fail('no write expected'))
+    assert table.get_view()['mode'] == 'blank'
+
+
+def test_restore_replace_clears_the_view(client, dm_token, live_map, monkeypatch):
+    import core.db as core_db
+    import ops.backup_restore as backup_restore
+    _send(client, dm_token, live_map.map_id)
+    assert json.loads(appsettingGet('table_view'))['mode'] == 'rect'
+    summary = {'from': 'b.zip', 'created_at': 'x', 'uploads_restored': 0, 'requeued_downloads': 0,
+               'safety_backup': 's.zip'}
+    monkeypatch.setattr(backup_restore, 'restore_replace', lambda path, include_uploads=True: summary)
+    monkeypatch.setattr(core_db, 'engine', type('E', (), {'dispose': lambda self: None})())
+    r = client.post('/backup/import', data={'mode': 'replace'}, files={'backupFile': ('b.zip', b'zip')},
+                    headers=auth(dm_token))
+    assert r.status_code == 200, r.text
+    assert table._view['mode'] == 'blank'
+    assert json.loads(appsettingGet('table_view'))['mode'] == 'blank'
+
+
+def test_displays_reports_a_local_window_that_survived_a_restart(client, dm_token, launcher_stub, monkeypatch):
+    monkeypatch.setattr(_td, 'status', lambda: {'open': True, 'url': table._local_url()})
+    table._open_on = None
+    assert client.get('/ttrpg/table/displays', headers=auth(dm_token)).json()['open_on'] == 'local'
+    r = _post(client, '/ttrpg/table/display/close', {'target': 'local'}, dm_token)
+    assert r.json() == {'ok': True, 'open_on': None} and launcher_stub['close'] == 1
+
+
+def test_displays_does_not_claim_a_window_another_box_opened(client, dm_token, launcher_stub, monkeypatch):
+    monkeypatch.setattr(_td, 'status', lambda: {'open': True, 'url': 'http://192.168.9.60:8086/ttrpg/table?t=a'})
+    assert client.get('/ttrpg/table/displays', headers=auth(dm_token)).json()['open_on'] is None

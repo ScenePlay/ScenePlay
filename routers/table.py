@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import math
 import os
 import re
@@ -25,6 +26,7 @@ from security.deps import ApiError, require_dm
 from sql import appsettingGet, appsettingSet
 
 router = APIRouter(prefix='/ttrpg/table')
+log = logging.getLogger(__name__)
 
 NO_STORE = 'no-store, no-cache, must-revalidate, max-age=0'
 MODES = ('blank', 'whole', 'rect', 'auto')
@@ -60,28 +62,63 @@ def _active_map():
     return tblBattleMaps.query.filter_by(session_id=sess.session_id, is_active=1).first()
 
 
+def _coerce(saved):
+    """A stored record as a clean one, or None if any field does not coerce."""
+    if not isinstance(saved, dict) or saved.get('mode') not in MODES:
+        return None
+    try:
+        rec = {'mode': saved['mode'], 'seq': int(saved.get('seq', 0))}
+        mid = saved.get('map_id')
+        rec['map_id'] = None if mid is None else int(mid)
+        for k in ('x1', 'y1', 'x2', 'y2'):
+            v = float(saved.get(k, 0.0))
+            if not math.isfinite(v):
+                return None
+            rec[k] = v
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if rec['mode'] != 'blank' and rec['map_id'] is None:
+        return None
+    return rec
+
+
 def _load():
-    """The record, reading the appsetting once after a (simulated) restart."""
+    """The record, reading the appsetting once after a (simulated) restart.
+    Anything stored that does not coerce to a clean record loads as blank."""
     global _view
     if _view is None:
-        rec = _blank()
         try:
             saved = json.loads(appsettingGet('table_view') or '')
-            if isinstance(saved, dict) and saved.get('mode') in MODES:
-                rec = {**rec, **{k: saved[k] for k in rec if k in saved}}
         except (TypeError, ValueError):
-            pass
-        _view = rec
+            saved = None
+        _view = {**_blank(), **(_coerce(saved) or {})}
     return _view
 
 
 def get_view():
+    """The view record. A non-blank record for a map that is not the active map
+    of the active session is cleared (memory and appsetting), so switching
+    session or map away and back can never bring an old view back."""
+    global _view
     with _lock:
         rec = dict(_load())
+    if rec['mode'] == 'blank':
+        return rec
     bm = _active_map()
-    if rec['mode'] != 'blank' and (bm is None or bm.map_id != rec['map_id']):
-        return _blank(rec['seq'])
-    return rec
+    if bm is not None and bm.map_id == rec['map_id']:
+        return rec
+    with _lock:
+        if _view == rec:        # else a Send landed meanwhile: judge that one instead
+            blank = _blank(rec['seq'])
+            try:
+                appsettingSet('table_view', json.dumps(blank))
+                _view = blank
+            except Exception:   # reads blank anyway; the next read tries again
+                log.warning('table display: could not clear a stale view', exc_info=True)
+        cur = dict(_view)
+    if cur['mode'] != 'blank' and (bm is None or cur['map_id'] != bm.map_id):
+        return _blank(cur['seq'])
+    return cur
 
 
 def set_view(map_id, mode, rect, persist):
@@ -154,6 +191,20 @@ def view_link(user=Depends(require_dm)):
     return {'path': f'/ttrpg/table?t={table_token()}'}
 
 
+def _table_effects(effects, fog):
+    """Effects for the table: no fog clouds, none anchored under fog (the same
+    half-open cell test tokens get), and never the DM's label."""
+    out = []
+    for e in effects:
+        if e.get('shape') == 'cloud':
+            continue
+        ax, ay = e.get('anchor_x') or 0, e.get('anchor_y') or 0
+        if any(x1 <= ax < x2 and y1 <= ay < y2 for x1, y1, x2, y2 in fog):
+            continue
+        out.append({k: v for k, v in e.items() if k != 'label'})
+    return out
+
+
 @router.get('/state')
 def table_state(t: str = ''):
     """What the table screen draws: the OBS map state minus everything OBS-only
@@ -165,11 +216,14 @@ def table_state(t: str = ''):
     bm = _active_map()
     if bm is None or not bm.bg_image:
         return {'live': False, 'title': obs._title_payload(sess)}
+    view = get_view()
+    if view['mode'] == 'blank':
+        # Nothing about the map leaves while the table shows the title card.
+        return {'live': False, 'title': obs._title_payload(sess), 'view': view}
     from routers.battlemap import _collapse_state
     tokens, effects = obs._map_payload(bm)
     fog = obs._fog_rects(effects)
     visible = [tk for tk in tokens if not obs._hidden_by_fog(tk, fog)]
-    view = get_view()
     from models.ttrpg import tblBattleMapFloorplans
     fp = tblBattleMapFloorplans.query.filter_by(map_id=bm.map_id).first()
     doors, fp_key = {}, None
@@ -187,7 +241,7 @@ def table_state(t: str = ''):
         'is_video': bm.bg_image.rsplit('.', 1)[-1].lower() in ('mp4', 'webm', 'ogv'),
         'cols': bm.grid_cols, 'rows': bm.grid_rows,
         'tokens': visible,
-        'effects': [e for e in effects if e.get('shape') != 'cloud'],
+        'effects': _table_effects(effects, fog),
         'fog': [{'x1': r[0], 'y1': r[1], 'x2': r[2], 'y2': r[3]} for r in fog],
         'floorplan_version': obs._map_floorplan_version(bm.map_id),
         'floorplan_key': fp_key,
@@ -212,7 +266,7 @@ def table_floorplan(t: str = '', map_id: int = 0):
     none = {'ok': True, 'version': None, 'floorplan': None}
     bm = _active_map()
     # Only the live map's plan is ever served: the others are unrevealed.
-    if bm is None or not bm.bg_image or bm.map_id != map_id:
+    if bm is None or not bm.bg_image or bm.map_id != map_id or get_view()['mode'] == 'blank':
         return none
     fp = tblBattleMapFloorplans.query.filter_by(map_id=map_id).first()
     if not fp:
@@ -224,6 +278,10 @@ def table_floorplan(t: str = '', map_id: int = 0):
 
 
 # --- open / close the full-screen display, here or on another ScenePlay box ---
+
+def _local_url():
+    return f'http://127.0.0.1:{config.PORT}/ttrpg/table?t={table_token()}'
+
 
 def _remote_boxes():
     """Active Remote-role devices as {ip: label}."""
@@ -246,10 +304,12 @@ def _known_ips():
 @router.get('/displays')
 def displays(user=Depends(require_dm)):
     global _open_on
-    local_open = table_display.status()['open']
+    st = table_display.status()
     with _open_lock:
-        if _open_on == 'local' and not local_open:
+        if _open_on == 'local' and not st['open']:
             _open_on = None
+        elif _open_on is None and st['open'] and st['url'] == _local_url():
+            _open_on = 'local'      # opened here before a restart lost _open_on
         current = _open_on
     out = [{'id': 'local', 'label': 'This machine'}]
     out += [{'id': ip, 'label': label} for ip, label in _remote_boxes().items()]
@@ -289,7 +349,7 @@ def _remote_call(target, action):
 def _act(action, target):
     if target == 'local':
         if action == 'open':
-            res = table_display.open_display(f'http://127.0.0.1:{config.PORT}/ttrpg/table?t={table_token()}')
+            res = table_display.open_display(_local_url())
         else:
             res = table_display.close_display()
         if not res.get('ok'):

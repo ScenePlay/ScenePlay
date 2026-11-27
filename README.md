@@ -447,10 +447,16 @@ A second screen (TV or projector) that shows the live battle map to the players.
   - Only the box that opened the display can close it.
 - **Any browser:** paste the copied link into a browser on any device.
 - **`?rotate=90|180|270`:** add to the link for a sideways or overhead projector.
-- **Video:** a scene video covers the table while it plays; the table returns when it ends.
+- **Video:** a scene video should cover the table while it plays and the table should return when it ends (expected; check it on your hardware).
+- **Keep the link private:** the map image itself is the full picture; the page draws the fog on top, the same as the OBS map and the player map. Treat the table link like the OBS link: do not share it with players.
 - **Needs:** Chromium on the display machine.
 - **Not yet:** Windows, older Pi OS (launching only; the copied link works anywhere).
 - **Not drawn on the table:** the DCC level-collapse banner, 3D.
+- **Check on your hardware:**
+  - Open on "This machine" shows the kiosk window; Close removes it.
+  - Start a scene video while the table is open: the video appears on top, and the table returns when it ends.
+  - The screen does not blank during a long fight.
+  - Restart ScenePlay while the table display is open, then press Close: the window must close.
 
 ### Producer console
 **Producer console** (`/ttrpg/producer`, DM login): a second person on their own laptop can run the stream —
