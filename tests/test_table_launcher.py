@@ -1,0 +1,115 @@
+import subprocess
+
+import pytest
+
+import core.config as config
+from integrations import table_display as td
+
+
+class FakeProc:
+    _next = 1000
+
+    def __init__(self, cmd, **kw):
+        FakeProc._next += 1
+        self.pid = FakeProc._next
+        self.cmd = cmd
+        self.kw = kw
+        self.code = None
+
+    def poll(self):
+        return self.code
+
+    def wait(self, timeout=None):
+        self.code = 0
+        return 0
+
+
+@pytest.fixture
+def launcher(monkeypatch):
+    td._proc = None
+    td._url = None
+    made = []
+
+    def popen(cmd, **kw):
+        p = FakeProc(cmd, **kw)
+        made.append(p)
+        return p
+
+    killed = []
+    monkeypatch.setattr(subprocess, 'Popen', popen)
+    monkeypatch.setattr(td.os, 'killpg', lambda pid, sig: killed.append(pid))
+    monkeypatch.setattr(td.shutil, 'which', lambda n: '/usr/bin/chromium' if n == 'chromium' else None)
+    monkeypatch.setattr(td.os, 'name', 'posix')
+    monkeypatch.setenv('DISPLAY', ':0')
+    monkeypatch.delenv('WAYLAND_DISPLAY', raising=False)
+    monkeypatch.setattr(config, 'INTEGRATIONS', True)
+    yield made, killed
+    td._proc = None
+    td._url = None
+
+
+def test_open_starts_kiosk_with_the_url_and_profile_dir(launcher):
+    made, _ = launcher
+    r = td.open_display('http://x/table?t=1')
+    assert r == {'ok': True, 'pid': made[0].pid}
+    cmd = made[0].cmd
+    assert cmd[0] == '/usr/bin/chromium'
+    assert '--kiosk' in cmd and '--app=http://x/table?t=1' in cmd
+    assert any(a.startswith('--user-data-dir=') and a.endswith('table_display_profile') for a in cmd)
+    assert made[0].kw['start_new_session'] is True
+    assert made[0].kw['stdout'] == subprocess.DEVNULL
+    assert td.status() == {'open': True, 'url': 'http://x/table?t=1'}
+
+
+def test_open_twice_closes_the_first_window(launcher):
+    made, killed = launcher
+    td.open_display('http://x/a')
+    td.open_display('http://x/b')
+    assert killed == [made[0].pid]
+    assert len(made) == 2
+    assert td.status() == {'open': True, 'url': 'http://x/b'}
+
+
+def test_close_when_nothing_is_open_is_ok(launcher):
+    assert td.close_display() == {'ok': True}
+    td.open_display('http://x/a')
+    assert td.close_display() == {'ok': True}
+    assert td.status() == {'open': False, 'url': None}
+
+
+def test_status_reads_closed_after_the_window_is_closed_by_hand(launcher):
+    made, _ = launcher
+    td.open_display('http://x/a')
+    made[0].code = 0
+    assert td.status() == {'open': False, 'url': None}
+
+
+def test_refused_on_a_dev_instance(launcher, monkeypatch):
+    made, _ = launcher
+    monkeypatch.setattr(config, 'INTEGRATIONS', False)
+    assert td.open_display('http://x') == {'ok': False, 'error': 'Table display is off on a dev instance.'}
+    assert not made
+
+
+def test_refused_on_windows(launcher, monkeypatch):
+    made, _ = launcher
+    monkeypatch.setattr(td.os, 'name', 'nt')
+    r = td.open_display('http://x')
+    assert r['error'] == 'Opening the table display is not supported on Windows yet. Use the link instead.'
+    assert not made
+
+
+def test_refused_without_a_desktop_session(launcher, monkeypatch):
+    made, _ = launcher
+    monkeypatch.delenv('DISPLAY', raising=False)
+    r = td.open_display('http://x')
+    assert r == {'ok': False, 'error': 'This machine has no desktop session to show the table on.'}
+    assert not made
+
+
+def test_refused_without_a_browser(launcher, monkeypatch):
+    made, _ = launcher
+    monkeypatch.setattr(td.shutil, 'which', lambda n: None)
+    r = td.open_display('http://x')
+    assert r == {'ok': False, 'error': 'Chromium is not installed on this machine.'}
+    assert not made
