@@ -121,10 +121,10 @@ New `routers/table.py`, prefix `/ttrpg/table`, registered before the SPA catch-a
 | `GET /ttrpg/table?t=` | table token | The page |
 | `GET /ttrpg/table/state?t=` | table token | Map, visible tokens, effects, fog, floorplan version, view record |
 | `GET /ttrpg/table/view?t=` | table token | Just the view record (cheap, polled often) |
-| `GET /ttrpg/table/floorplan?t=` | table token | **New filtered feed**: only the walls, doors and props the 2D rules above would draw. No zones, no unrevealed pieces. Pieces lying wholly inside fog are dropped too (*my call*); partly covered ones are sent and the solid fog paints over them. The OBS floorplan sibling is not reused: it sends the whole plan. |
+| `GET /ttrpg/table/floorplan?t=` | table token | **New filtered feed**: only the walls, doors and props the 2D rules above would draw. No zones, no unrevealed pieces. Walls and doors are clipped at fog: only the parts outside fog are sent; props under fog are dropped; a wall lying exactly along a fog edge counts as hidden. Only the active, live map is served. The OBS floorplan sibling is not reused: it sends the whole plan. |
 | `GET /ttrpg/table/displays` | `require_dm` | This machine + Remote-role boxes, and where the display is open |
 | `POST /ttrpg/table/display/open`, `/close` | `require_dm` | Open / close on the chosen machine |
-| `POST /ttrpg/table/display/receive` | LAN, no session (like `/receive_led_patterns`) | What another ScenePlay box calls to open / close the display here |
+| `POST /ttrpg/table/display/receive` | No session; known devices only (active rows of the servers table), loopback / proxied callers refused | What another ScenePlay box calls to open / close the display here |
 | `POST /ttrpg/table/view` | `require_dm` | Set the view (`mode`, rect, `map_id`, `follow` flag) |
 | `GET /ttrpg/table/link` | `require_dm` | Token path for the Copy link |
 
@@ -181,3 +181,16 @@ Another ScenePlay box: the DM's server posts `{action, port, token}` to that box
 - How the table page draws walls, doors and props (port of the DM map's 2D drawing; whether textures are needed for it).
 - Keeping the screen awake on the display machine if blanking turns out to be a problem on the Pi.
 - Kiosk flags that behave on both Pi OS (Wayland) and a Linux PC desktop.
+
+## Changes made during the build
+
+- **Other ScenePlay box:** it accepts open / close only from devices in its own device list (active rows of its servers table, filled by its device scan).
+  - Loopback and proxied callers are refused.
+  - It builds the address itself from the caller's IP.
+  - Only the box that opened the display can close it.
+  - So the display box must have found the DM's box in a device scan once. Both boxes need this version.
+- **Fog clipping:** walls and doors are clipped at fog (only the parts outside fog are sent); props under fog are dropped; a wall exactly along a fog edge counts as hidden. The floor plan feed serves only the active, live map.
+- **`/ttrpg/table/state`** carries `floorplan_key` (page refetches walls when map, plan version or fog changes), `title`, and `doors` limited to visible doors.
+- **Outline on the DM map:** shows the rectangle that was sent; a wide screen shows a little extra map at the sides that the outline does not include.
+- **Errors:** the table page falls back to the title card on any drawing error; network timeout is 4 s.
+- **Not drawn on the table:** the DCC level-collapse banner; 3D.

@@ -430,6 +430,28 @@ thumbnails and durations.
 Schedule scene activations by time (e.g. lights on at dusk) via the Cron
 Schedules table.
 
+### Table display
+A second screen (TV or projector) that shows the live battle map to the players. Only player-safe content is drawn.
+
+- **What it shows:** the active map, visible tokens, effects, solid fog, and the walls, doors and props the players can see. Nothing under fog, no DM notes.
+- **DM controls:** the **Table** block on the battle map.
+  - **Send view to table:** shows exactly what you see now.
+  - **Follow me:** sends every pan and zoom while ticked.
+  - **Auto:** automatic camera on the party.
+  - **Whole map**, **Blank** (title card).
+  - **Open / Close** with **Show table on** (dropdown).
+  - **Copy:** link for any browser.
+- **Show table on:** this machine, or another ScenePlay box.
+  - Both boxes need this version.
+  - On the display box, run a device scan once so it knows the DM's box.
+  - Only the box that opened the display can close it.
+- **Any browser:** paste the copied link into a browser on any device.
+- **`?rotate=90|180|270`:** add to the link for a sideways or overhead projector.
+- **Video:** a scene video covers the table while it plays; the table returns when it ends.
+- **Needs:** Chromium on the display machine.
+- **Not yet:** Windows, older Pi OS (launching only; the copied link works anywhere).
+- **Not drawn on the table:** the DCC level-collapse banner, 3D.
+
 ### Producer console
 **Producer console** (`/ttrpg/producer`, DM login): a second person on their own laptop can run the stream —
 arm a shot in Preview, Take or Auto it to Program (OBS Studio Mode), watch snapshot thumbnails of Program,
