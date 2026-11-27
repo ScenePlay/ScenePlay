@@ -186,10 +186,23 @@
     }
   }
 
+  // ── fetching (failed fetches are dropped; the next tick retries) ───────────
+  // A hung request would hold its poll loop's busy flag, so every fetch gives
+  // up after 4 s.
+  const FETCH_TIMEOUT_MS = 4000;
+  function getJson(u) {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), FETCH_TIMEOUT_MS);
+    return fetch(u, {cache: 'no-store', signal: ac.signal})
+      .then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })
+      .finally(() => clearTimeout(timer));
+  }
+
   // ── floor plan layer (port of _fpvRender in battlemap/map.js) ───────────────
   // Draws exactly what /floorplan sends: already filtered and clipped to fog.
   let fpKey;              // floorplan_key the layer was fetched for (undefined = not synced)
   let fpMap = null;       // map_id that key belongs to
+  let fpVer = null;       // floorplan_version that key belongs to
   let fpPlan = null;      // {walls, doors, props} or null
   let fpRev = 0;          // bumped whenever fpPlan is replaced
   let fpDrawn = '';       // signature of what is on screen
@@ -198,15 +211,21 @@
 
   function fpSync(d) {
     if (d.floorplan_key === fpKey) return;
-    const key = d.floorplan_key, mapId = d.map_id;
-    if (mapId !== fpMap) setPlan(null);     // never show the last map's walls on this one
-    fpKey = key; fpMap = mapId;
+    const key = d.floorplan_key, mapId = d.map_id, ver = d.floorplan_version;
+    // A new map or a new plan version clears the layer at once; the new plan is
+    // drawn when it arrives. Only a fog-only change (same map, same version)
+    // keeps the old drawing meanwhile: the fog layer already covers what it hides.
+    if (mapId !== fpMap || ver !== fpVer) setPlan(null);
+    fpKey = key; fpMap = mapId; fpVer = ver;
     if (key == null) { setPlan(null); return; }
-    fetch(FP_URL + '&map_id=' + encodeURIComponent(mapId), {cache: 'no-store'})
-      .then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })
+    getJson(FP_URL + '&map_id=' + encodeURIComponent(mapId))
       .then(res => {
         if (fpKey !== key) return;                      // a newer key won the race
-        setPlan((res && res.floorplan) || null);
+        const plan = (res && res.floorplan) || null;
+        setPlan(plan);
+        // No plan for a key that says there is one (the map was briefly not
+        // active): not final, so the next state poll asks again.
+        if (!plan) fpKey = undefined;
         if (showing === 'map') drawFloorplan();
       })
       .catch(() => { if (fpKey === key) fpKey = undefined; });   // retry on the next state
@@ -263,6 +282,7 @@
   // ── the map ─────────────────────────────────────────────────────────────────
   let cell = 0, cols = 0, rows = 0;   // base layout: the whole map fitted to the stage
   let lastSig = '';
+  let shownMap = null;     // map_id currently laid out
   let lastPosSig = '';
   let lastMoveAt = 0;
   const camState = { get lastMoveAt() { return lastMoveAt; } };   // frameFor's clock
@@ -270,21 +290,22 @@
 
   function showMap(d, v) {
     const fit = fitBox(d.cols, d.rows, W, H);
-    const fresh = showing !== 'map' || fit.cell !== cell || d.cols !== cols || d.rows !== rows;
-    cell = fit.cell; cols = d.cols; rows = d.rows;
+    const fresh = showing !== 'map' || d.map_id !== shownMap
+      || fit.cell !== cell || d.cols !== cols || d.rows !== rows;
+    cell = fit.cell; cols = d.cols; rows = d.rows; shownMap = d.map_id;
     showing = 'map';
 
     const sig = JSON.stringify([d.map_id, d.bg_url, d.is_video, cell, d.tokens, d.effects, d.fog]);
     if (sig !== lastSig) {
-      lastSig = sig;
       const inner = el('map-inner');
       inner.style.width = fit.w + 'px';
       inner.style.height = fit.h + 'px';
       setBackground(d);
+      drawFog(el('fog'), d.fog, cell);       // fog first: nothing below may outrun it
       drawGrid(el('grid'), cols, rows, cell);
       drawEffects(el('fx'), d.effects, cell);
       drawTokens(el('tokens'), d.tokens, cell);
-      drawFog(el('fog'), d.fog, cell);
+      lastSig = sig;                         // only once every layer is drawn
     }
     fpSync(d);
     drawFloorplan();
@@ -347,11 +368,18 @@
   // ── what to show ────────────────────────────────────────────────────────────
   // The map is drawn only when the view and the state name the same live map;
   // anything else (blank, a map switch in flight, no active map) is the title card.
+  // A drawing error falls back to the title card (never a half-drawn map) and
+  // the next render tries again from scratch.
   function render() {
     const d = state, v = view;
-    const live = d && d.live && v && v.mode !== 'blank' && v.map_id != null && v.map_id === d.map_id;
-    if (!live) { showTitle(d && d.title); return; }
-    showMap(d, v);
+    try {
+      const live = d && d.live && v && v.mode !== 'blank' && v.map_id != null && v.map_id === d.map_id;
+      if (!live) { showTitle(d && d.title); return; }
+      showMap(d, v);
+    } catch (err) {
+      console.warn('table: render failed, showing the title card', err);
+      try { showTitle(d && d.title); } catch (e) {}
+    }
   }
 
   // Each request takes a ticket when it is SENT; a view is only taken from a
@@ -368,10 +396,6 @@
     return {same, jumped};
   }
 
-  // ── polling (failed fetches are dropped; the next tick retries) ────────────
-  function getJson(u) {
-    return fetch(u, {cache: 'no-store'}).then(r => { if (!r.ok) throw new Error(r.status); return r.json(); });
-  }
 
   let stateBusy = false, stateAgain = false;
   function pollState() {
