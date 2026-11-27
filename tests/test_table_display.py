@@ -485,42 +485,132 @@ def test_remote_on_an_old_version_gives_a_clear_message(client, dm_token, remote
     assert 'Table Pi runs an older ScenePlay without the table display.' in r.text
 
 
-def test_remote_launcher_refusal_passes_its_text(client, dm_token, remote_box, launcher_stub):
-    remote_box['resp'] = _Resp(200, {'ok': False, 'error': 'Chromium is not installed on this machine.'})
-    r = _post(client, '/ttrpg/table/display/open', {'target': '192.168.9.50'}, dm_token)
-    assert r.status_code == 502 and 'Chromium is not installed' in r.text
+@pytest.fixture()
+def known_callers(client):
+    from models.serverIP import tblserversip as IP
+    for i, ip in ((9911, '192.168.9.60'), (9912, '192.168.9.61'), (9913, '::1'), (9914, '10.9.9.9')):
+        db.session.add(IP(ServerIP_ID=i, serverName='n', ipAddress=ip, ports='8086',
+                          active=0 if ip == '10.9.9.9' else 1, serverroleid=1))
+    db.session.add(IP(ServerIP_ID=9915, serverName='v6', ipAddress='fd00::5', ports='8086',
+                      active=1, serverroleid=1))
+    db.session.commit()
+    yield
+    db.session.rollback()
+    IP.query.filter(IP.ServerIP_ID.in_(range(9911, 9916))).delete(synchronize_session=False)
+    db.session.commit()
 
 
-def test_receive_builds_the_url_from_the_callers_address(client, launcher_stub):
-    r = _post(client, '/ttrpg/table/display/receive', {'action': 'open', 'port': 8086, 'token': 'a' * 32})
+def _from(client, host):
+    from starlette.testclient import TestClient
+    return TestClient(client.app, client=(host, 50000))
+
+
+def _recv(c, action='open', port=8086, token='a' * 32, **extra):
+    return _post(c, '/ttrpg/table/display/receive', {'action': action, 'port': port, 'token': token, **extra})
+
+
+def test_receive_builds_the_url_from_the_callers_address(client, launcher_stub, known_callers):
+    r = _recv(_from(client, '192.168.9.60'))
     assert r.json() == {'ok': True, 'pid': 1}
-    assert launcher_stub['open'] == ['http://testclient:8086/ttrpg/table?t=' + 'a' * 32]
+    assert launcher_stub['open'] == ['http://192.168.9.60:8086/ttrpg/table?t=' + 'a' * 32]
 
 
-def test_receive_close(client, launcher_stub):
-    r = _post(client, '/ttrpg/table/display/receive', {'action': 'close', 'port': 8086, 'token': 'a' * 32})
-    assert r.json() == {'ok': True} and launcher_stub['close'] == 1
+def test_receive_brackets_an_ipv6_caller(client, launcher_stub, known_callers):
+    _recv(_from(client, 'fd00::5'))
+    assert launcher_stub['open'] == ['http://[fd00::5]:8086/ttrpg/table?t=' + 'a' * 32]
+
+
+@pytest.mark.parametrize('host', ['evil.example#', 'testclient', '192.168.9.60/x'])
+def test_receive_refuses_a_caller_that_is_not_an_ip(client, launcher_stub, known_callers, host):
+    assert _recv(_from(client, host)).status_code == 400
+    assert launcher_stub['open'] == []
+
+
+@pytest.mark.parametrize('host', ['127.0.0.1', '::1'])
+def test_receive_refuses_a_loopback_caller(client, launcher_stub, known_callers, host):
+    assert _recv(_from(client, host)).status_code == 403
+    assert launcher_stub['open'] == [] and launcher_stub['close'] == 0
+
+
+def test_receive_refuses_unknown_callers_for_open_and_close(client, launcher_stub, known_callers):
+    for host in ('192.168.9.99', '10.9.9.9'):   # not listed / listed but inactive
+        for act in ('open', 'close'):
+            r = _recv(_from(client, host), action=act)
+            assert r.status_code == 403 and r.json()['code'] == 'unknown_caller'
+            assert 'Run a device scan here first.' in r.text
+    assert launcher_stub['open'] == [] and launcher_stub['close'] == 0
+
+
+def test_receive_close_only_by_the_opener(client, launcher_stub, known_callers, monkeypatch):
+    opener, other = _from(client, '192.168.9.60'), _from(client, '192.168.9.61')
+    assert _recv(other, action='close').json() == {'ok': True}      # nothing open: harmless
+    assert launcher_stub['close'] == 0
+    url = 'http://192.168.9.60:8086/ttrpg/table?t=' + 'a' * 32
+    monkeypatch.setattr(_td, 'status', lambda: {'open': True, 'url': url})
+    r = _recv(other, action='close')
+    assert r.status_code == 403 and launcher_stub['close'] == 0
+    assert _recv(opener, action='close').json() == {'ok': True}
+    assert launcher_stub['close'] == 1
 
 
 @pytest.mark.parametrize('token,port', [
     ('zz', 8086), ('a' * 31 + '/', 8086), ('a' * 32 + '\n', 8086), ('A' * 32, 8086), (None, 8086),
     ('a' * 32, 0), ('a' * 32, 65536), ('a' * 32, 'x'), ('a' * 32, True), ('a' * 32, 80.5),
 ])
-def test_receive_rejects_a_bad_token_or_port(client, launcher_stub, token, port):
-    r = _post(client, '/ttrpg/table/display/receive', {'action': 'open', 'port': port, 'token': token})
-    assert r.status_code == 400
+def test_receive_rejects_a_bad_token_or_port(client, launcher_stub, known_callers, token, port):
+    assert _recv(_from(client, '192.168.9.60'), port=port, token=token).status_code == 400
     assert launcher_stub['open'] == []
 
 
-def test_receive_rejects_an_unknown_action(client, launcher_stub):
-    r = _post(client, '/ttrpg/table/display/receive', {'action': 'x', 'port': 8086, 'token': 'a' * 32})
-    assert r.status_code == 400
+def test_receive_rejects_an_unknown_action(client, launcher_stub, known_callers):
+    assert _recv(_from(client, '192.168.9.60'), action='x').status_code == 400
 
 
-def test_receive_ignores_any_url_field(client, launcher_stub):
-    _post(client, '/ttrpg/table/display/receive',
-          {'action': 'open', 'port': 8086, 'token': 'b' * 32, 'url': 'http://evil', 'host': 'evil'})
-    assert launcher_stub['open'] == ['http://testclient:8086/ttrpg/table?t=' + 'b' * 32]
+def test_receive_ignores_any_url_field(client, launcher_stub, known_callers):
+    _recv(_from(client, '192.168.9.60'), token='b' * 32, url='http://evil', host='evil')
+    assert launcher_stub['open'] == ['http://192.168.9.60:8086/ttrpg/table?t=' + 'b' * 32]
+
+
+def test_dm_side_message_when_the_box_does_not_know_us(client, dm_token, remote_box, launcher_stub):
+    remote_box['resp'] = _Resp(403, {'error': 'x', 'code': 'unknown_caller', 'detail': 'x'})
+    r = _post(client, '/ttrpg/table/display/open', {'target': '192.168.9.50'}, dm_token)
+    assert r.status_code == 502
+    assert 'Table Pi does not know this ScenePlay yet. Run a device scan on Table Pi first.' in r.text
+
+
+def test_remote_error_envelope_and_non_json_reply(client, dm_token, remote_box, launcher_stub):
+    remote_box['resp'] = _Resp(500, {'error': 'boom', 'code': 'x', 'detail': 'boom'})
+    r = _post(client, '/ttrpg/table/display/open', {'target': '192.168.9.50'}, dm_token)
+    assert 'Table Pi: boom' in r.text
+
+    class Bad(_Resp):
+        def json(self):
+            raise ValueError('no json')
+    remote_box['resp'] = Bad(200)
+    r = _post(client, '/ttrpg/table/display/open', {'target': '192.168.9.50'}, dm_token)
+    assert 'Table Pi gave an unexpected answer.' in r.text
+
+
+def test_remote_launcher_refusal_is_prefixed_with_the_label(client, dm_token, remote_box, launcher_stub):
+    remote_box['resp'] = _Resp(200, {'ok': False, 'error': 'Chromium is not installed on this machine.'})
+    r = _post(client, '/ttrpg/table/display/open', {'target': '192.168.9.50'}, dm_token)
+    assert 'Table Pi: Chromium is not installed on this machine.' in r.text
+
+
+def test_switching_target_closes_the_old_window_first(client, dm_token, remote_box, launcher_stub):
+    _post(client, '/ttrpg/table/display/open', {'target': 'local'}, dm_token)
+    r = _post(client, '/ttrpg/table/display/open', {'target': '192.168.9.50'}, dm_token)
+    assert r.json()['open_on'] == '192.168.9.50'
+    assert launcher_stub['close'] == 1
+    r = _post(client, '/ttrpg/table/display/open', {'target': 'local'}, dm_token)
+    assert remote_box['posts'][-1][1]['action'] == 'close'
+    assert r.json()['open_on'] == 'local'
+
+
+def test_closing_another_target_keeps_open_on(client, dm_token, remote_box, launcher_stub):
+    _post(client, '/ttrpg/table/display/open', {'target': '192.168.9.50'}, dm_token)
+    r = _post(client, '/ttrpg/table/display/close', {'target': 'local'}, dm_token)
+    assert r.json() == {'ok': True, 'open_on': '192.168.9.50'}
 
 
 def test_local_open_then_closed_by_hand_reads_not_open(client, dm_token, launcher_stub):
@@ -538,4 +628,6 @@ def test_remote_target_refused_on_a_dev_instance(client, dm_token, remote_box, l
 
 
 def test_live_state_carries_the_title(client, live_map):
-    assert 'title' in _state(client).json()
+    from models.ttrpg import tblSessions
+    sess = tblSessions.query.filter_by(status='active').first()
+    assert _state(client).json()['title'] == obs._title_payload(sess)

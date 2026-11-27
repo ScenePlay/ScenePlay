@@ -6,11 +6,13 @@ The record lives in this module (`_view`; None = not loaded yet) and in the
 (persist=False) is never written, so a restart restores the last Send."""
 import hashlib
 import hmac
+import ipaddress
 import json
 import math
 import os
 import re
 import threading
+from urllib.parse import urlsplit
 
 import requests
 from fastapi import APIRouter, Depends, Request
@@ -31,6 +33,7 @@ _TOKEN_RE = re.compile(r'[0-9a-f]{32}')
 
 _lock = threading.Lock()
 _view = None        # in-memory view record; None = read the appsetting on next use
+_open_lock = threading.Lock()
 _open_on = None     # 'local' | '<ip>' | None: where the DM last opened the display
 
 
@@ -224,27 +227,33 @@ def table_floorplan(t: str = '', map_id: int = 0):
 
 def _remote_boxes():
     """Active Remote-role devices as {ip: label}."""
-    from core.db import db
+    from integrations.remotes import remote_boxes
+    return {str(r.ipAddress): (r.serverName or '').strip() or str(r.ipAddress) for r in remote_boxes()}
+
+
+def _known_ips():
+    """Addresses of every active device this box knows (any role)."""
     from models.serverIP import tblserversip as IP
-    from models.serverRole import tblserverrole as Role
-    from sqlalchemy import select
-    query = (select(IP, Role).where(Role.ID == IP.serverroleid)
-             .where(Role.name == 'Remote').where(IP.active == 1))
-    boxes = {}
-    for row in db.session.execute(query).fetchall():
-        ip = str(row[0].ipAddress)
-        boxes[ip] = (row[0].serverName or '').strip() or ip
-    return boxes
+    out = set()
+    for r in IP.query.filter_by(active=1).all():
+        try:
+            out.add(ipaddress.ip_address((r.ipAddress or '').strip()))
+        except ValueError:
+            pass
+    return out
 
 
 @router.get('/displays')
 def displays(user=Depends(require_dm)):
     global _open_on
-    if _open_on == 'local' and not table_display.status()['open']:
-        _open_on = None
+    local_open = table_display.status()['open']
+    with _open_lock:
+        if _open_on == 'local' and not local_open:
+            _open_on = None
+        current = _open_on
     out = [{'id': 'local', 'label': 'This machine'}]
     out += [{'id': ip, 'label': label} for ip, label in _remote_boxes().items()]
-    return {'displays': out, 'open_on': _open_on}
+    return {'displays': out, 'open_on': current}
 
 
 def _remote_call(target, action):
@@ -266,9 +275,27 @@ def _remote_call(target, action):
         body = resp.json()
     except ValueError:
         body = None
-    if resp.status_code >= 400 or not isinstance(body, dict):
-        raise ApiError(502, f'{label} did not answer. Is it switched on?', code='unreachable')
+    if not isinstance(body, dict):
+        raise ApiError(502, f'{label} gave an unexpected answer.', code='bad_answer')
+    if resp.status_code == 403 and body.get('code') == 'unknown_caller':
+        raise ApiError(502, f'{label} does not know this ScenePlay yet. Run a device scan on {label} first.',
+                       code='unknown_caller')
+    if resp.status_code >= 400 or not body.get('ok'):
+        text = body.get('error') or body.get('detail') or 'The display refused.'
+        raise ApiError(502, f'{label}: {text}', code='display_refused')
     return body
+
+
+def _act(action, target):
+    if target == 'local':
+        if action == 'open':
+            res = table_display.open_display(f'http://127.0.0.1:{config.PORT}/ttrpg/table?t={table_token()}')
+        else:
+            res = table_display.close_display()
+        if not res.get('ok'):
+            raise ApiError(502, res.get('error') or 'The display refused.', code='display_refused')
+    else:
+        _remote_call(target, action)
 
 
 def _run(action, data):
@@ -276,17 +303,22 @@ def _run(action, data):
     target = data.get('target')
     if not isinstance(target, str) or not target:
         raise ApiError(400, 'target is required', code='bad_target')
-    if target == 'local':
+    if action == 'open':
+        with _open_lock:
+            prev = _open_on
+        if prev and prev != target:
+            try:
+                _act('close', prev)
+            except ApiError:
+                pass
+    _act(action, target)
+    with _open_lock:
         if action == 'open':
-            res = table_display.open_display(f'http://127.0.0.1:{config.PORT}/ttrpg/table?t={table_token()}')
-        else:
-            res = table_display.close_display()
-    else:
-        res = _remote_call(target, action)
-    if not res.get('ok'):
-        raise ApiError(502, res.get('error') or 'The display refused.', code='display_refused')
-    _open_on = target if action == 'open' else None
-    return {'ok': True, 'open_on': _open_on}
+            _open_on = target
+        elif _open_on == target:
+            _open_on = None
+        current = _open_on
+    return {'ok': True, 'open_on': current}
 
 
 @router.post('/display/open')
@@ -302,7 +334,8 @@ def display_close(data: dict = Depends(json_body), user=Depends(require_dm)):
 @router.post('/display/receive')
 def display_receive(request: Request, data: dict = Depends(json_body)):
     """Session-less, called by another ScenePlay box. The address is the caller's
-    own (never a URL from the body); only the port and the token are taken."""
+    own, parsed as an IP (never a URL from the body); only port and token are taken.
+    Only devices this box knows may call it, and only the opener may close."""
     action, port, token = data.get('action'), data.get('port'), data.get('token')
     if action not in ('open', 'close'):
         raise ApiError(400, 'unknown action', code='bad_action')
@@ -310,11 +343,25 @@ def display_receive(request: Request, data: dict = Depends(json_body)):
         raise ApiError(400, 'bad token', code='bad_token')
     if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
         raise ApiError(400, 'bad port', code='bad_port')
+    try:
+        caller = ipaddress.ip_address(request.client.host if request.client else '')
+    except ValueError:
+        raise ApiError(400, 'bad caller address', code='bad_caller')
+    if caller.is_loopback:
+        raise ApiError(403, 'forbidden', code='forbidden')
+    if caller not in _known_ips():
+        raise ApiError(403, 'This ScenePlay does not know that device. Run a device scan here first.',
+                       code='unknown_caller')
     if action == 'close':
+        cur = table_display.status()
+        if not cur['open']:
+            return {'ok': True}
+        try:
+            opener = ipaddress.ip_address(urlsplit(cur['url'] or '').hostname or '')
+        except ValueError:
+            opener = None
+        if opener != caller:
+            raise ApiError(403, 'forbidden', code='forbidden')
         return table_display.close_display()
-    host = request.client.host if request.client else None
-    if not host:
-        raise ApiError(400, 'unknown caller address', code='bad_caller')
-    if ':' in host:
-        host = f'[{host}]'
+    host = f'[{caller}]' if caller.version == 6 else str(caller)
     return table_display.open_display(f'http://{host}:{port}/ttrpg/table?t={token}')

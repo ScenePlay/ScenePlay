@@ -30,18 +30,14 @@ def _close_locked():
     proc, _proc, _url = _proc, None, None
     if proc is None:
         return
-    if proc.poll() is not None:
-        # The main process is gone but Chromium helpers in its group may still
-        # hold the profile lock.
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except OSError:
-            pass
-        return
+    # Always signal the group: with the main process gone, Chromium helpers may
+    # still hold the profile lock.
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except OSError:
         pass
+    if proc.poll() is not None:
+        return
     try:
         proc.wait(timeout=3)
     except subprocess.TimeoutExpired:

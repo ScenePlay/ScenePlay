@@ -35,6 +35,15 @@ def _record_remote_fail(ip_address, err):
         pass   # never let telemetry break the push loop
 
 
+def remote_boxes():
+    """Active Remote-role device rows (tblserversip)."""
+    query = (select(IP, Role)
+             .where(Role.ID == IP.serverroleid)
+             .where(Role.name == 'Remote')
+             .where(IP.active == 1))
+    return [row[0] for row in db.session.execute(query).fetchall()]
+
+
 def remoteSend(LEDPattern):
     # Parse once up front; a malformed pattern should fail here, not per device.
     try:
@@ -45,12 +54,8 @@ def remoteSend(LEDPattern):
 
     # Use the app's db session (this runs inside a request) instead of a second
     # long-lived engine/session created at import time.
-    query = (select(IP, Role)
-             .where(Role.ID == IP.serverroleid)
-             .where(Role.name == 'Remote')
-             .where(IP.active == 1))
-    for row in db.session.execute(query).fetchall():
-        ip_address = str(row[0].ipAddress)
+    for box in remote_boxes():
+        ip_address = str(box.ipAddress)
         api_url = f"http://{ip_address}:{REMOTE_PORT}/receive_led_patterns"
         try:
             requests.post(api_url, json=payload, timeout=REMOTE_TIMEOUT)
