@@ -24,7 +24,7 @@ mimetypes.add_type('text/javascript', '.js')
 mimetypes.add_type('text/javascript', '.mjs')
 
 # Prefixes that are never the SPA shell (API, files, preserved contracts, overlays).
-_NOT_SPA = ('/api', '/static', '/ttrpg/obs/', '/assets/', '/backups/', '/handouts/',
+_NOT_SPA = ('/api', '/static', '/ttrpg/obs/', '/ttrpg/table/','/assets/', '/backups/', '/handouts/',
             '/activatescenes', '/receive_led_patterns', '/isAlive', '/killqueue',
             '/nextsong', '/nextvideo', '/set_volume', '/processyt', '/favicon.ico',
             '/music_', '/video_', '/updateWLEDSupport', '/docs', '/openapi.json', '/redoc', '/mcp')
@@ -63,6 +63,9 @@ class CacheHeadersMiddleware:
         if path.startswith('/ttrpg/obs/') and not path.startswith('/ttrpg/obs/feed/'):
             # OBS browser sources poll live state and token-gated renders:
             # nothing there may ever be cached (routes/obs.py's after_request).
+            policy = b'no-store, no-cache, must-revalidate, max-age=0'
+        elif path == '/ttrpg/table' or path.startswith('/ttrpg/table/'):
+            # The table screen polls live view state: never cache it.
             policy = b'no-store, no-cache, must-revalidate, max-age=0'
         elif path.startswith('/ttrpg/producer/api/snap/'):
             # Producer console snapshot endpoints return live captures.
@@ -177,6 +180,7 @@ def create_app(testing=False):
     _include_optional(app, 'routers.relay_admin')
     _include_optional(app, 'routers.obs')
     _include_optional(app, 'routers.producer')
+    _include_optional(app, 'routers.table')
     _include_optional(app, 'routers.network')
 
     @app.get('/api/v1/health')

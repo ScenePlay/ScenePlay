@@ -500,6 +500,8 @@ def map_activate(map_id: int, user=Depends(require_dm)):
     tblBattleMaps.query.filter_by(session_id=bm.session_id).update({'is_active': 0})
     bm.is_active = 1
     db.session.commit()
+    from routers.table import clear_view
+    clear_view()
     _push_map_state(bm)
     activation_ts = datetime.now(timezone.utc).isoformat()
     for t in bm.tokens:
