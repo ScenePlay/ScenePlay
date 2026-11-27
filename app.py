@@ -24,7 +24,7 @@ mimetypes.add_type('text/javascript', '.js')
 mimetypes.add_type('text/javascript', '.mjs')
 
 # Prefixes that are never the SPA shell (API, files, preserved contracts, overlays).
-_NOT_SPA = ('/api', '/static', '/ttrpg/obs/', '/ttrpg/table/','/assets/', '/backups/', '/handouts/',
+_NOT_SPA = ('/api', '/static', '/ttrpg/obs/', '/ttrpg/table/', '/assets/', '/backups/', '/handouts/',
             '/activatescenes', '/receive_led_patterns', '/isAlive', '/killqueue',
             '/nextsong', '/nextvideo', '/set_volume', '/processyt', '/favicon.ico',
             '/music_', '/video_', '/updateWLEDSupport', '/docs', '/openapi.json', '/redoc', '/mcp')

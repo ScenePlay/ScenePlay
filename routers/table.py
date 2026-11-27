@@ -83,8 +83,8 @@ def set_view(map_id, mode, rect, persist):
         _view = {'map_id': int(map_id), 'mode': mode, 'x1': float(x1), 'y1': float(y1),
                  'x2': float(x2), 'y2': float(y2), 'seq': seq}
         rec = dict(_view)
-    if persist:
-        appsettingSet('table_view', json.dumps(rec))
+        if persist:
+            appsettingSet('table_view', json.dumps(rec))
     return rec
 
 
@@ -93,7 +93,7 @@ def clear_view():
     with _lock:
         _view = _blank(_load()['seq'] + 1)
         rec = dict(_view)
-    appsettingSet('table_view', json.dumps(rec))
+        appsettingSet('table_view', json.dumps(rec))
 
 
 def _clean_rect(data, bm):
@@ -137,9 +137,65 @@ def view_set(data: dict = Depends(json_body), user=Depends(require_dm)):
     if bm is None or bm.map_id != map_id:
         raise ApiError(400, 'that is not the active map', code='not_active_map')
     rect = _clean_rect(data, bm) if mode == 'rect' else None
-    return set_view(map_id, mode, rect, persist=not data.get('follow'))
+    return set_view(map_id, mode, rect, persist=data.get('follow') is not True)
 
 
 @router.get('/link')
 def view_link(user=Depends(require_dm)):
     return {'path': f'/ttrpg/table?t={table_token()}'}
+
+
+@router.get('/state')
+def table_state(t: str = ''):
+    """What the table screen draws: the OBS map state minus everything OBS-only
+    or DM-only, with fog-hidden tokens already dropped."""
+    check_table_token(t)
+    from models.ttrpg import tblSessions
+    import routers.obs as obs
+    sess = tblSessions.query.filter_by(status='active').first()
+    bm = _active_map()
+    if bm is None or not bm.bg_image:
+        return {'live': False, 'title': obs._title_payload(sess)}
+    from routers.battlemap import _collapse_state
+    tokens, effects = obs._map_payload(bm)
+    fog = obs._fog_rects(effects)
+    visible = [tk for tk in tokens if not obs._hidden_by_fog(tk, fog)]
+    view = get_view()
+    out = {
+        'live': True,
+        'map_id': bm.map_id,
+        'bg_url': obs.static_url(f'uploads/battlemaps/{bm.bg_image}'),
+        'is_video': bm.bg_image.rsplit('.', 1)[-1].lower() in ('mp4', 'webm', 'ogv'),
+        'cols': bm.grid_cols, 'rows': bm.grid_rows,
+        'tokens': visible,
+        'effects': [e for e in effects if e.get('shape') != 'cloud'],
+        'fog': [{'x1': r[0], 'y1': r[1], 'x2': r[2], 'y2': r[3]} for r in fog],
+        'floorplan_version': obs._map_floorplan_version(bm.map_id),
+        'doors': obs._map_door_states(bm.map_id),
+        'collapse': _collapse_state(bm),
+        'view': view,
+    }
+    if view['mode'] == 'auto':
+        through, pinned = obs._pick_through(bm, visible)
+        out['zoom'] = obs._zoom_cfg()
+        out['through_token_id'] = (through or {}).get('token_id')
+        out['focus_token_id'] = (through or {}).get('token_id') if pinned is not None and through else None
+    return out
+
+
+@router.get('/floorplan')
+def table_floorplan(t: str = '', map_id: int = 0):
+    check_table_token(t)
+    from models.ttrpg import tblBattleMapFloorplans
+    from ttrpg.floorplan import player_2d_view
+    import routers.obs as obs
+    fp = tblBattleMapFloorplans.query.filter_by(map_id=map_id).first()
+    if not fp:
+        return {'ok': True, 'version': None, 'floorplan': None}
+    bm = _active_map()
+    fog = []
+    if bm is not None and bm.map_id == map_id:
+        _, effects = obs._map_payload(bm)
+        fog = obs._fog_rects(effects)
+    return {'ok': True, 'version': fp.version,
+            'floorplan': player_2d_view(json.loads(fp.json_data), fog)}

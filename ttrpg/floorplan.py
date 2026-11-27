@@ -745,3 +745,24 @@ def floorplan_layout_text(clean):
     if walls:
         lines.append('Everything not listed is flat open floor at ground level.')
     return '\n'.join(lines)
+
+
+def player_2d_view(plan, fog):
+    """The part of a floor plan the table screen may draw: walls, doors and
+    props only, honouring the 2D visibility switches (mirrors _fpvSync in
+    map.js) and dropping pieces lying wholly inside fog (x1, y1, x2, y2 rects)."""
+    plan = plan or {}
+
+    def inside(x, y):
+        return any(a <= x <= c and b <= y <= d for a, b, c, d in fog)
+
+    def seg_fogged(w):
+        return any(a <= w['x1'] <= c and b <= w['y1'] <= d
+                   and a <= w['x2'] <= c and b <= w['y2'] <= d for a, b, c, d in fog)
+
+    all_walls = bool(plan.get('show_walls_2d'))
+    walls = [w for w in plan.get('walls') or [] if (all_walls or w.get('show')) and not seg_fogged(w)]
+    doors = [d for d in plan.get('doors') or [] if all_walls and not seg_fogged(d)]
+    props = [p for p in plan.get('props') or []
+             if plan.get('show_props_2d') and not inside(p['x'], p['y'])]
+    return {'walls': walls, 'doors': doors, 'props': props}

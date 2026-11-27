@@ -5262,26 +5262,7 @@ def map_state(t: str = ''):
     # broadcast never carries what the party has not uncovered.
     visible = [t for t in tokens if not _hidden_by_fog(t, fog)]
 
-    # Resolved against the VISIBLE list on purpose: the 3D view stands in this
-    # token, so it has to be one we actually sent. A featured player who is
-    # off the map — or inside fog — yields nothing, and the source falls back
-    # to the 2D render rather than adopting a viewpoint that isn't there.
-    # The view follows whoever moved LAST, so the shot goes where the action
-    # is rather than staying with whoever the DM clicked most recently. The
-    # featured player is the fallback, for a map where nothing has moved yet.
-    through = None
-    pinned = viewed_character_id()
-    if pinned is not None:
-        through = next((t for t in visible if t['entity_type'] == 'player'
-                        and t['entity_id'] == pinned), None)
-    if through is None:
-        last_id = _last_moved_token_id(bm)
-        if last_id is not None:
-            through = next((t for t in visible if t['token_id'] == last_id), None)
-    featured = featured_id()
-    if through is None and featured is not None and featured != DM_TILE_ID:
-        through = next((t for t in visible
-                        if t['entity_type'] == 'player' and t['entity_id'] == featured), None)
+    through, pinned = _pick_through(bm, visible)
     return {
         'live': True,
         'bg_url': static_url(f'uploads/battlemaps/{bm.bg_image}'),
@@ -5318,6 +5299,31 @@ def map_state(t: str = ''):
         # square is worth.
         'movement_scale': bm.movement_scale or 1.0,
     }
+
+
+def _pick_through(bm, visible):
+    """(through token or None, pinned character id or None) for the map state."""
+    # Resolved against the VISIBLE list on purpose: the 3D view stands in this
+    # token, so it has to be one we actually sent. A featured player who is
+    # off the map — or inside fog — yields nothing, and the source falls back
+    # to the 2D render rather than adopting a viewpoint that isn't there.
+    # The view follows whoever moved LAST, so the shot goes where the action
+    # is rather than staying with whoever the DM clicked most recently. The
+    # featured player is the fallback, for a map where nothing has moved yet.
+    through = None
+    pinned = viewed_character_id()
+    if pinned is not None:
+        through = next((t for t in visible if t['entity_type'] == 'player'
+                        and t['entity_id'] == pinned), None)
+    if through is None:
+        last_id = _last_moved_token_id(bm)
+        if last_id is not None:
+            through = next((t for t in visible if t['token_id'] == last_id), None)
+    featured = featured_id()
+    if through is None and featured is not None and featured != DM_TILE_ID:
+        through = next((t for t in visible
+                        if t['entity_type'] == 'player' and t['entity_id'] == featured), None)
+    return through, pinned
 
 
 def _three_d_available(bm):
