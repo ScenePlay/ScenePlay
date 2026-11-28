@@ -11,7 +11,7 @@ const BASE = '/ttrpg/table';
 const FOLLOW_MS = 250;     // at most one follow post per 250 ms, plus a trailing one
 const TICK_MS = 5000;      // re-check active map / open state / current view
 const NOT_ACTIVE = 'Activate this map to use the table display';
-const ONLY_2D = '2D view only';
+const POSE_MS = 250;       // how often Follow me looks at the 3D camera
 
 export function mountTableControl(ctx, d) {
   const sidebar = document.getElementById('sidebar');
@@ -57,6 +57,19 @@ export function mountTableControl(ctx, d) {
     + 'border:2px dashed var(--ttrpg-accent);';
   mapEl.appendChild(frame);
 
+  // ── controls inside the 3D view's top bar ───────────────────────────────────────
+  const bar = document.createElement('span');
+  bar.id = 'tbl-3d-bar';
+  bar.style.cssText = 'display:none;align-items:center;gap:8px;white-space:nowrap;';
+  render(bar, html`<button type="button" id="tbl-3d-send" title="Show the table this 3D view" style="background:rgba(255,255,255,.08);border:1px solid #777;color:#f2f0ec;border-radius:6px;padding:4px 10px;font-size:.8rem;cursor:pointer;">Send view to table</button>
+    <label style="display:flex;align-items:center;gap:4px;font-size:.8rem;color:#ccc;cursor:pointer;margin:0;" title="Keep the table on this camera as you move"><input type="checkbox" id="tbl-3d-follow"> Follow me</label>`);
+  const barFollow = bar.querySelector('#tbl-3d-follow');
+  {
+    const top = document.getElementById('bm3d-topbar');
+    const hintEl = document.getElementById('bm3d-hint');
+    if (top) top.insertBefore(bar, hintEl && hintEl.parentElement === top ? hintEl : null);
+  }
+
   function showView(v, t) {
     if (!v || typeof v !== 'object' || t < applied) return;
     applied = t;
@@ -79,12 +92,12 @@ export function mountTableControl(ctx, d) {
     const off = !active;
     $('tbl-inactive').style.display = off ? '' : 'none';
     for (const id of VIEW_IDS) {
-      const only2d = in3d && (id === 'tbl-send' || id === 'tbl-follow-label');
       const el = id === 'tbl-follow-label' ? followBox : $(id);
-      el.disabled = off || only2d;
-      $(id).title = off ? NOT_ACTIVE : only2d ? ONLY_2D : $(id).dataset.title;
+      el.disabled = off;
+      $(id).title = off ? NOT_ACTIVE : $(id).dataset.title;
     }
-    if ((off || in3d) && follow) setFollow(false);
+    bar.style.display = in3d && !off ? 'flex' : 'none';
+    if (off && follow) setFollow(false);
   }
 
   function paintStatus() {
@@ -101,10 +114,21 @@ export function mountTableControl(ctx, d) {
              x2: (left + viewport.clientWidth) / cell, y2: (top + viewport.clientHeight) / cell };
   }
 
+  // The DM's 3D camera, when the 3D view is open (BM3D is the shared viewer).
+  function pose3d() {
+    const p = in3d && window.BM3D && window.BM3D.getPose && window.BM3D.getPose();
+    return p || null;
+  }
+
+  // "Send view" / "Follow me" mean my 2D rectangle, or my 3D camera while in 3D.
   async function postView(mode, isFollow = false) {
     if (dead) return;
     const body = { map_id: mapId, mode, x1: 0, y1: 0, x2: 0, y2: 0 };
-    if (mode === 'rect') { const r = visibleRect(); if (!r) return; Object.assign(body, r); }
+    if (mode === 'rect' && in3d) {
+      const p = pose3d();
+      if (!p) { if (!isFollow) toast.error('The 3D view is still loading.'); return; }
+      body.mode = '3d'; body.pose = p;
+    } else if (mode === 'rect') { const r = visibleRect(); if (!r) return; Object.assign(body, r); }
     if (isFollow) body.follow = true;
     const t = ++ticket;
     try {
@@ -127,10 +151,24 @@ export function mountTableControl(ctx, d) {
   }
   function setFollow(on) {
     follow = !!on;
-    followBox.checked = follow;
+    followBox.checked = follow; barFollow.checked = follow;
     if (!follow && followTimer) { clearTimeout(followTimer); followTimer = null; }
+    lastPose = '';
     if (follow) followNow();
   }
+  // In 3D nothing scrolls: look at the camera a few times a second and send it
+  // when it has moved.
+  let lastPose = '';
+  const poseTick = setInterval(() => {
+    if (!follow || !in3d || dead || document.hidden) return;
+    const p = pose3d();
+    if (!p) return;
+    const sig = [p.x, p.y, p.z, p.yaw, p.pitch].map(n => n.toFixed(3)).join(',');
+    if (sig === lastPose) return;
+    lastPose = sig;
+    postView('rect', true);
+  }, POSE_MS);
+  offs.push(() => clearInterval(poseTick));
   const onScroll = () => followNow();
   viewport.addEventListener('scroll', onScroll, { passive: true });
   offs.push(() => viewport.removeEventListener('scroll', onScroll));
@@ -140,12 +178,14 @@ export function mountTableControl(ctx, d) {
     offs.push(() => ro.disconnect());
   }
 
-  // ── 3D: Send / Follow are 2D only ────────────────────────────────────────────────
+  // ── 3D: the same two controls, mirrored into the 3D view's top bar ───────────────
+  // (the 3D view covers the whole page, sidebar included). Switching between 2D
+  // and 3D ends Follow me: the next Send says which of the two the table shows.
   const overlay = document.getElementById('bm3d-overlay');
   if (overlay && window.MutationObserver) {
     const mo = new MutationObserver(() => {
       const now = overlay.style.display !== 'none';
-      if (now !== in3d) { in3d = now; paint(); }
+      if (now !== in3d) { in3d = now; if (follow) setFollow(false); paint(); }
     });
     mo.observe(overlay, { attributes: true, attributeFilter: ['style'] });
     offs.push(() => mo.disconnect());
@@ -238,6 +278,12 @@ export function mountTableControl(ctx, d) {
   on('tbl-blank', 'click', () => { setFollow(false); postView('blank'); });
   on('tbl-follow', 'change', () => setFollow(followBox.checked));
   on('tbl-copy', 'click', copyLink);
+  {
+    const send3 = () => postView('rect'), fol3 = () => setFollow(barFollow.checked);
+    const sb = bar.querySelector('#tbl-3d-send');
+    sb.addEventListener('click', send3); barFollow.addEventListener('change', fol3);
+    offs.push(() => { sb.removeEventListener('click', send3); barFollow.removeEventListener('change', fol3); });
+  }
 
   paint();
   checkActive();
@@ -250,5 +296,6 @@ export function mountTableControl(ctx, d) {
     offs.forEach(fn => { try { fn(); } catch (e) { /* already gone */ } });
     frame.remove();
     box.remove();
+    bar.remove();
   };
 }

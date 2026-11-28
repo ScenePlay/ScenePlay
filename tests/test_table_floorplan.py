@@ -77,3 +77,21 @@ def test_no_fog_returns_segments_unchanged():
 def test_empty_or_missing_plan():
     assert player_2d_view({}, []) == {'walls': [], 'doors': [], 'props': []}
     assert player_2d_view(None, []) == {'walls': [], 'doors': [], 'props': []}
+
+
+def test_player_3d_view_keeps_everything_but_what_fog_hides():
+    from ttrpg.floorplan import player_3d_view
+    plan = {'schema_version': 2, 'default_wall_height_ft': 12, 'wall_style': 'stone',
+            'elevations': [{'x': 0, 'y': 0, 'w': 2, 'h': 2, 'ft': 5}],
+            'walls': [{'x1': 5, 'y1': 7, 'x2': 8, 'y2': 7}, {'x1': 6.5, 'y1': 7, 'x2': 8, 'y2': 7}],
+            'doors': [{'x1': 0, 'y1': 1, 'x2': 1, 'y2': 1, 'id': 'd1'},
+                      {'x1': 7, 'y1': 8, 'x2': 8, 'y2': 8, 'id': 'd2'}],
+            'props': [{'x': 7, 'y': 7, 'type': 'chest'}, {'x': 1, 'y': 1, 'type': 'barrel'}]}
+    out = player_3d_view(plan, [(6, 6, 9, 9)])
+    assert [(w['x1'], w['x2']) for w in out['walls']] == [(5, 6)]     # hidden wall hides without `show`
+    assert [d['id'] for d in out['doors']] == ['d1']
+    assert [p['type'] for p in out['props']] == ['barrel']
+    for k in ('schema_version', 'default_wall_height_ft', 'wall_style', 'elevations'):
+        assert out[k] == plan[k]
+    assert len(plan['walls']) == 2                                    # the stored plan is untouched
+    assert player_3d_view(plan, [])['walls'] == plan['walls']

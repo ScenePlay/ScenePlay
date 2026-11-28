@@ -117,7 +117,11 @@ window.BM3D = (function () {
   var _fogSig = null;
   var _decalSig = null;
   var _lastEffects = null;
-  var view = { kind: 'overview', tokenId: null };   // 'first' | 'fly' | 'overview'
+  var view = { kind: 'overview', tokenId: null };   // 'first' | 'fly' | 'overview' | 'pose'
+  // 'pose' = a camera some other screen is steering (the table display mirrors
+  // the DM's camera): no input, the camera eases to poseTarget.
+  var poseTarget = null;          // { pos: Vector3, yaw, pitch }
+  var POSE_RATE = 6;              // 1/s; settles in well under a second
   var keys = {};
   var flyPos = null;
   var _flyMouse = false;          // fly-mode: mouse button held = fly forward
@@ -2161,8 +2165,17 @@ window.BM3D = (function () {
   }
 
   function isBlind() {
-    return playerFog() && view.kind === 'first' && fogRects.length &&
-           inFog(camera.position.x, camera.position.z);
+    if (!playerFog() || !fogRects.length) return false;
+    var x = camera.position.x, z = camera.position.z;
+    if (view.kind === 'first') return inFog(x, z);
+    // A mirrored camera flies: it is only blinded INSIDE a fog volume, not when
+    // it looks down on one from above (same height the volumes are built to).
+    if (view.kind === 'pose') {
+      var top = floorAt(x, z) +
+                Math.max(3, ((plan && plan.default_wall_height_ft) || 10) * FT * 1.5);
+      return camera.position.y < top && inFog(x, z);
+    }
+    return false;
   }
 
   function tokenVisible(rec) {
@@ -2526,7 +2539,7 @@ window.BM3D = (function () {
   }
 
   function onPointerMove(dx, dy) {
-    if (view.kind === 'overview') return;
+    if (view.kind === 'overview' || view.kind === 'pose') return;
     yaw -= dx * 0.0024;
     yawTarget = null;          // a human took the wheel; stop auto-facing
     idleScanUntil = 0;         // ...and stop the idle look-around with it
@@ -2640,6 +2653,12 @@ window.BM3D = (function () {
       var minY = floorAt(flyPos.x, flyPos.z) + 0.3;
       if (flyPos.y < minY) flyPos.y = minY;
       camera.position.copy(flyPos);
+    } else if (view.kind === 'pose' && poseTarget) {
+      var pf = 1 - Math.exp(-POSE_RATE * dt);
+      camera.position.lerp(poseTarget.pos, pf);
+      var dyaw = Math.atan2(Math.sin(poseTarget.yaw - yaw), Math.cos(poseTarget.yaw - yaw));
+      yaw += dyaw * pf;
+      pitch += (poseTarget.pitch - pitch) * pf;
     }
     _tickIdleScan();
     _easeYaw(dt);
@@ -3497,9 +3516,35 @@ window.BM3D = (function () {
     return true;
   }
 
+  // Where the camera is and where it looks: plain numbers another screen can
+  // be handed (see setPose). null while the viewer is closed.
+  function getPose() {
+    if (!open_ || !camera) return null;
+    return { x: camera.position.x, y: camera.position.y, z: camera.position.z,
+             yaw: yaw, pitch: pitch };
+  }
+
+  // Hold the camera at a pose taken from getPose() on another screen. The
+  // first pose (or snap = true) cuts straight there; later ones ease.
+  function setPose(p, snap) {
+    if (!open_ || !camera || !p) return false;
+    var v = [Number(p.x), Number(p.y), Number(p.z), Number(p.yaw), Number(p.pitch)];
+    for (var i = 0; i < v.length; i++) if (!isFinite(v[i])) return false;
+    poseTarget = { pos: new THREE.Vector3(v[0], v[1], v[2]), yaw: v[3], pitch: v[4] };
+    yawTarget = null;
+    if (view.kind !== 'pose') { setView({ kind: 'pose', tokenId: null }); snap = true; }
+    if (snap) {
+      camera.position.copy(poseTarget.pos);
+      yaw = poseTarget.yaw; pitch = poseTarget.pitch;
+    }
+    return true;
+  }
+
   return {
     open: openViewer,
     close: closeViewer,
+    getPose: getPose,
+    setPose: setPose,
     onState: onState,
     setFloorplan: setFloorplan,
     setDraftFloorplan: setDraftFloorplan,

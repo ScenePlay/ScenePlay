@@ -496,16 +496,17 @@ def map_reorder(map_id: int, form: dict = Depends(form_or_json), user=Depends(re
     return {'ok': True}
 
 
-def _clear_table_view(bm):
-    """A new live map starts the table on its title card. Only the active
-    session's maps count, and a failure here never stops the activation."""
+def _show_on_table(bm):
+    """A new live map goes straight to the table display, like the OBS map.
+    Only the active session's maps count, and a failure here never stops the
+    activation."""
     try:
         sess = tblSessions.query.filter_by(status='active').first()
         if sess is not None and sess.session_id == bm.session_id:
             import routers.table as table
-            table.clear_view()
+            table.show_map(bm.map_id)
     except Exception:
-        log.warning('table display: could not clear the view on map activate', exc_info=True)
+        log.warning('table display: could not show the newly active map', exc_info=True)
 
 
 @router.post('/{map_id}/activate')
@@ -514,7 +515,7 @@ def map_activate(map_id: int, user=Depends(require_dm)):
     tblBattleMaps.query.filter_by(session_id=bm.session_id).update({'is_active': 0})
     bm.is_active = 1
     db.session.commit()
-    _clear_table_view(bm)
+    _show_on_table(bm)
     _push_map_state(bm)
     activation_ts = datetime.now(timezone.utc).isoformat()
     for t in bm.tokens:

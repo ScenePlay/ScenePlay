@@ -29,7 +29,8 @@ router = APIRouter(prefix='/ttrpg/table')
 log = logging.getLogger(__name__)
 
 NO_STORE = 'no-store, no-cache, must-revalidate, max-age=0'
-MODES = ('blank', 'whole', 'rect', 'auto')
+MODES = ('blank', 'whole', 'rect', 'auto', '3d')
+POSE_KEYS = ('x', 'y', 'z', 'yaw', 'pitch')   # the DM's 3D camera, as BM3D.getPose() gives it
 REMOTE_TIMEOUT = 4
 _TOKEN_RE = re.compile(r'[0-9a-f]{32}')
 
@@ -79,7 +80,23 @@ def _coerce(saved):
         return None
     if rec['mode'] != 'blank' and rec['map_id'] is None:
         return None
+    if rec['mode'] == '3d':
+        pose = _pose_of(saved.get('pose'))
+        if pose is None:
+            return None
+        rec['pose'] = pose
     return rec
+
+
+def _pose_of(raw):
+    """Five finite numbers as a clean pose dict, or None."""
+    if not isinstance(raw, dict):
+        return None
+    try:
+        pose = {k: float(raw.get(k)) for k in POSE_KEYS}
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return pose if all(math.isfinite(v) for v in pose.values()) else None
 
 
 def _load():
@@ -121,13 +138,15 @@ def get_view():
     return cur
 
 
-def set_view(map_id, mode, rect, persist):
+def set_view(map_id, mode, rect, persist, pose=None):
     global _view
     x1, y1, x2, y2 = rect if rect else (0.0, 0.0, 0.0, 0.0)
     with _lock:
         seq = _load()['seq'] + 1
         _view = {'map_id': int(map_id), 'mode': mode, 'x1': float(x1), 'y1': float(y1),
                  'x2': float(x2), 'y2': float(y2), 'seq': seq}
+        if mode == '3d':
+            _view['pose'] = dict(pose)
         rec = dict(_view)
         if persist:
             appsettingSet('table_view', json.dumps(rec))
@@ -140,6 +159,14 @@ def clear_view():
         _view = _blank(_load()['seq'] + 1)
         rec = dict(_view)
         appsettingSet('table_view', json.dumps(rec))
+
+
+def show_map(map_id):
+    """A map was just made the live one: put it on the table, as the OBS map
+    does. Whole map, or Auto when the table was already following in Auto. A
+    rectangle from the old map would mean nothing on the new one."""
+    mode = 'auto' if _load().get('mode') == 'auto' else 'whole'
+    return set_view(map_id, mode, None, True)
 
 
 def _clean_rect(data, bm):
@@ -155,6 +182,23 @@ def _clean_rect(data, bm):
     if x2 <= 0 or y2 <= 0 or x1 >= cols or y1 >= rows:
         raise ApiError(400, 'rect is off the map', code='bad_rect')
     return max(0.0, x1), max(0.0, y1), min(float(cols), x2), min(float(rows), y2)
+
+
+def _clean_pose(data, bm):
+    """The DM's 3D camera for a '3d' view, kept within sight of the map."""
+    pose = _pose_of(data.get('pose'))
+    if pose is None:
+        raise ApiError(400, 'pose needs x, y, z, yaw and pitch as numbers', code='bad_pose')
+    import routers.obs as obs
+    if not obs._map_floorplan_version(bm.map_id):
+        raise ApiError(400, 'This map has no 3D floor plan yet.', code='no_3d')
+    far = 4.0 * max(bm.grid_cols, bm.grid_rows)
+    pose['x'] = min(max(pose['x'], -far), bm.grid_cols + far)
+    pose['z'] = min(max(pose['z'], -far), bm.grid_rows + far)
+    pose['y'] = min(max(pose['y'], -far), far)
+    pose['pitch'] = min(max(pose['pitch'], -math.pi / 2), math.pi / 2)
+    pose['yaw'] = math.atan2(math.sin(pose['yaw']), math.cos(pose['yaw']))
+    return pose
 
 
 @router.get('')
@@ -183,7 +227,8 @@ def view_set(data: dict = Depends(json_body), user=Depends(require_dm)):
     if bm is None or bm.map_id != map_id:
         raise ApiError(400, 'that is not the active map', code='not_active_map')
     rect = _clean_rect(data, bm) if mode == 'rect' else None
-    return set_view(map_id, mode, rect, persist=data.get('follow') is not True)
+    pose = _clean_pose(data, bm) if mode == '3d' else None
+    return set_view(map_id, mode, rect, persist=data.get('follow') is not True, pose=pose)
 
 
 @router.get('/link')
@@ -191,18 +236,82 @@ def view_link(user=Depends(require_dm)):
     return {'path': f'/ttrpg/table?t={table_token()}'}
 
 
+_COVER_STEPS = 16     # sample grid per effect for the "fully under fog" test
+_COVER_EPS = 1e-6
+_CONE_HALF_DEG = 26.57   # must match CONE_HALF_RAD in web/obs/map_draw.js
+
+
+def _effect_points(e):
+    """Sample points (cells) over the area web/obs/map_draw.js draws for this
+    effect, edges included. None for a shape the page does not draw."""
+    ax, ay = float(e.get('anchor_x') or 0), float(e.get('anchor_y') or 0)
+    dim = float(e.get('size_ft') or 0) / 5.0
+    th = math.radians(float(e.get('angle') or 0))
+    n = _COVER_STEPS
+    shape = e.get('shape')
+    if shape == 'circle':
+        pts = [(ax, ay)]
+        for i in range(1, n + 1):
+            r = dim * i / n
+            pts += [(ax + r * math.cos(2 * math.pi * k / 32), ay + r * math.sin(2 * math.pi * k / 32))
+                    for k in range(32)]
+        return pts
+    if shape == 'cone':       # a pie slice: the tip, then arcs out to the full length
+        half = math.radians(_CONE_HALF_DEG)
+        pts = [(ax, ay)]
+        for i in range(1, n + 1):
+            r = dim * i / n
+            pts += [(ax + r * math.cos(th - half + 2 * half * k / n),
+                     ay + r * math.sin(th - half + 2 * half * k / n)) for k in range(n + 1)]
+        return pts
+    if shape == 'square':
+        return [(ax - dim + 2 * dim * i / n, ay - dim + 2 * dim * j / n)
+                for i in range(n + 1) for j in range(n + 1)]
+    if shape == 'line':       # dim long, one cell wide, turned about the anchor
+        c, s = math.cos(th), math.sin(th)
+        return [(ax + u * c - v * s, ay + u * s + v * c)
+                for u in (dim * i / n for i in range(n + 1))
+                for v in (-0.5 + j / n for j in range(n + 1))]
+    return None
+
+
+def _fully_under_fog(e, fog):
+    """True when every part of the effect lies under the fog clouds taken
+    together. A partly covered effect is not hidden: the page paints the fog
+    over it, as on the OBS map."""
+    if not fog:
+        return False
+    pts = _effect_points(e)
+    if pts is None:
+        return False
+    eps = _COVER_EPS
+    return all(any(x1 - eps <= x <= x2 + eps and y1 - eps <= y <= y2 + eps
+                   for x1, y1, x2, y2 in fog) for x, y in pts)
+
+
 def _table_effects(effects, fog):
-    """Effects for the table: no fog clouds, none anchored under fog (the same
-    half-open cell test tokens get), and never the DM's label."""
+    """Effects for the table: no fog clouds, none that lie wholly under fog,
+    and never the DM's label."""
     out = []
     for e in effects:
-        if e.get('shape') == 'cloud':
-            continue
-        ax, ay = e.get('anchor_x') or 0, e.get('anchor_y') or 0
-        if any(x1 <= ax < x2 and y1 <= ay < y2 for x1, y1, x2, y2 in fog):
+        if e.get('shape') == 'cloud' or _fully_under_fog(e, fog):
             continue
         out.append({k: v for k, v in e.items() if k != 'label'})
     return out
+
+
+def _table_title(sess):
+    """The title card for the table. The picture is shown only when the live
+    session has title art of its own: the shared default belongs to whichever
+    campaign set it, and must not appear on another campaign's table."""
+    import routers.obs as obs
+    title = dict(obs._title_payload(sess))
+    own = ''
+    if sess is not None:
+        own = (appsettingGet(f'obs_title_image:s{sess.session_id}', '') or '').strip()
+    if not own:
+        title['image_url'] = ''
+    return title
 
 
 @router.get('/state')
@@ -215,11 +324,11 @@ def table_state(t: str = ''):
     sess = tblSessions.query.filter_by(status='active').first()
     bm = _active_map()
     if bm is None or not bm.bg_image:
-        return {'live': False, 'title': obs._title_payload(sess)}
+        return {'live': False, 'title': _table_title(sess)}
     view = get_view()
     if view['mode'] == 'blank':
         # Nothing about the map leaves while the table shows the title card.
-        return {'live': False, 'title': obs._title_payload(sess), 'view': view}
+        return {'live': False, 'title': _table_title(sess), 'view': view}
     from routers.battlemap import _collapse_state
     tokens, effects = obs._map_payload(bm)
     fog = obs._fog_rects(effects)
@@ -228,14 +337,15 @@ def table_state(t: str = ''):
     fp = tblBattleMapFloorplans.query.filter_by(map_id=bm.map_id).first()
     doors, fp_key = {}, None
     if fp:
-        from ttrpg.floorplan import player_2d_view
-        shown = {d.get('id') for d in player_2d_view(json.loads(fp.json_data), fog)['doors']}
+        from ttrpg.floorplan import player_2d_view, player_3d_view
+        # 3D builds every door the fog does not hide; 2D only the ones switched on.
+        pick = player_3d_view if view['mode'] == '3d' else player_2d_view
+        shown = {d.get('id') for d in pick(json.loads(fp.json_data), fog)['doors']}
         doors = {k: v for k, v in obs._map_door_states(bm.map_id).items() if k in shown}
-        raw = json.dumps([bm.map_id, fp.version, sorted(tuple(r) for r in fog)])
-        fp_key = hashlib.sha256(raw.encode()).hexdigest()[:16]
+        fp_key = _fp_key(bm.map_id, fp.version, fog)
     out = {
         'live': True,
-        'title': obs._title_payload(sess),
+        'title': _table_title(sess),
         'map_id': bm.map_id,
         'bg_url': obs.static_url(f'uploads/battlemaps/{bm.bg_image}'),
         'is_video': bm.bg_image.rsplit('.', 1)[-1].lower() in ('mp4', 'webm', 'ogv'),
@@ -257,24 +367,57 @@ def table_state(t: str = ''):
     return out
 
 
+def _fp_key(map_id, version, fog):
+    raw = json.dumps([map_id, version, sorted(tuple(r) for r in fog)])
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def _live_plan(map_id):
+    """(plan dict, version, fog rects) for the live map, or None. Only the live
+    map's plan is ever served: the others are unrevealed."""
+    from models.ttrpg import tblBattleMapFloorplans
+    import routers.obs as obs
+    bm = _active_map()
+    if bm is None or not bm.bg_image or bm.map_id != map_id or get_view()['mode'] == 'blank':
+        return None
+    fp = tblBattleMapFloorplans.query.filter_by(map_id=map_id).first()
+    if not fp:
+        return None
+    _, effects = obs._map_payload(bm)
+    return json.loads(fp.json_data), fp.version, obs._fog_rects(effects)
+
+
 @router.get('/floorplan')
 def table_floorplan(t: str = '', map_id: int = 0):
     check_table_token(t)
-    from models.ttrpg import tblBattleMapFloorplans
     from ttrpg.floorplan import player_2d_view
-    import routers.obs as obs
-    none = {'ok': True, 'version': None, 'floorplan': None}
-    bm = _active_map()
-    # Only the live map's plan is ever served: the others are unrevealed.
-    if bm is None or not bm.bg_image or bm.map_id != map_id or get_view()['mode'] == 'blank':
-        return none
-    fp = tblBattleMapFloorplans.query.filter_by(map_id=map_id).first()
-    if not fp:
-        return none
-    _, effects = obs._map_payload(bm)
-    fog = obs._fog_rects(effects)
-    return {'ok': True, 'version': fp.version,
-            'floorplan': player_2d_view(json.loads(fp.json_data), fog)}
+    got = _live_plan(map_id)
+    if got is None:
+        return {'ok': True, 'version': None, 'floorplan': None}
+    plan, version, fog = got
+    return {'ok': True, 'version': version, 'floorplan': player_2d_view(plan, fog)}
+
+
+@router.get('/floorplan3d')
+def table_floorplan3d(t: str = '', map_id: int = 0):
+    """The plan the table's 3D viewer builds, in the shape BM3D's floorplanUrl
+    expects. `version` is the floorplan_key, so a fog change refetches it."""
+    check_table_token(t)
+    from ttrpg.floorplan import player_3d_view
+    got = _live_plan(map_id)
+    if got is None:
+        return {'ok': True, 'version': None, 'floorplan': None}
+    plan, version, fog = got
+    return {'ok': True, 'version': _fp_key(map_id, version, fog),
+            'floorplan': player_3d_view(plan, fog)}
+
+
+@router.get('/textures')
+def table_textures(t: str = ''):
+    """Texture-library manifest for the table's 3D viewer (the page has no login)."""
+    check_table_token(t)
+    from routers.textures import texture_manifest
+    return {'ok': True, 'textures': texture_manifest()}
 
 
 # --- open / close the full-screen display, here or on another ScenePlay box ---

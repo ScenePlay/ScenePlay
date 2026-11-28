@@ -122,12 +122,30 @@ def test_view_for_a_non_active_map_reads_blank(client, dm_token, live_map, other
     assert _read(client)['mode'] == 'blank'
 
 
-def test_activating_a_map_clears_the_view(client, dm_token, live_map, other_map):
+def test_activating_a_map_shows_it_whole_on_the_table(client, dm_token, live_map, other_map):
     _send(client, dm_token, live_map.map_id)
     h = auth(dm_token)
     assert client.post(f'/ttrpg/battlemap/{other_map.map_id}/activate', headers=h).status_code == 200
+    view = _read(client)
+    assert (view['mode'], view['map_id']) == ('whole', other_map.map_id)
     assert client.post(f'/ttrpg/battlemap/{live_map.map_id}/activate', headers=h).status_code == 200
-    assert _read(client)['mode'] == 'blank'
+    view = _read(client)
+    assert (view['mode'], view['map_id']) == ('whole', live_map.map_id)
+
+
+def test_activating_a_map_keeps_auto(client, dm_token, live_map, other_map):
+    table.set_view(live_map.map_id, 'auto', None, True)
+    r = client.post(f'/ttrpg/battlemap/{other_map.map_id}/activate', headers=auth(dm_token))
+    assert r.status_code == 200
+    view = _read(client)
+    assert (view['mode'], view['map_id']) == ('auto', other_map.map_id)
+
+
+def test_activating_a_map_from_blank_shows_it(client, dm_token, live_map, other_map):
+    table.clear_view()
+    r = client.post(f'/ttrpg/battlemap/{other_map.map_id}/activate', headers=auth(dm_token))
+    assert r.status_code == 200
+    assert _read(client)['mode'] == 'whole'
 
 
 @pytest.mark.parametrize('rect', [(3, 3, 3, 6), (5, 5, 2, 2), (float('nan'), 0, 4, 4), (20, 20, 30, 30)])
@@ -643,7 +661,7 @@ def test_remote_target_refused_on_a_dev_instance(client, dm_token, remote_box, l
 def test_live_state_carries_the_title(client, live_map):
     from models.ttrpg import tblSessions
     sess = tblSessions.query.filter_by(status='active').first()
-    assert _state(client).json()['title'] == obs._title_payload(sess)
+    assert _state(client).json()['title'] == table._table_title(sess)
 
 
 # --- final fix wave ---
@@ -663,14 +681,14 @@ def second_session(live_map):
     db.session.commit()
 
 
-def test_activate_completes_when_clear_view_fails(client, dm_token, live_map, other_map, monkeypatch):
+def test_activate_completes_when_the_table_update_fails(client, dm_token, live_map, other_map, monkeypatch):
     import routers.battlemap as battlemap
     pushed = []
 
-    def boom():
+    def boom(map_id):
         raise RuntimeError('database is locked')
 
-    monkeypatch.setattr(table, 'clear_view', boom)
+    monkeypatch.setattr(table, 'show_map', boom)
     monkeypatch.setattr(battlemap, '_push_map_state', lambda bm: pushed.append(bm.map_id))
     r = client.post(f'/ttrpg/battlemap/{other_map.map_id}/activate', headers=auth(dm_token))
     assert r.status_code == 200, r.text
@@ -706,9 +724,10 @@ def test_activating_a_map_of_another_session_leaves_the_view(client, dm_token, l
 
 @pytest.fixture()
 def fog_with_effects(live_map_with_fog):
-    """Adds a labelled effect under the fog (3,3) and one in the open (8,1)."""
+    """Adds a labelled effect wholly under the fog (4,4: it spans 2..6, the
+    cloud exactly) and one in the open (8,1)."""
     from models.ttrpg import tblBattleMapEffects
-    for x, y, label in ((3, 3, 'Hidden trap'), (8, 1, 'Fireball')):
+    for x, y, label in ((4, 4, 'Hidden trap'), (8, 1, 'Fireball')):
         db.session.add(tblBattleMapEffects(map_id=9101, shape='circle', label=label, anchor_x=x,
                                            anchor_y=y, size_ft=10, created_at='2026-01-01 00:00:00'))
     db.session.commit()
@@ -719,6 +738,44 @@ def test_table_effects_drop_fogged_ones_and_every_label(client, fog_with_effects
     effects = _state(client).json()['effects']
     assert [(e['anchor_x'], e['anchor_y']) for e in effects] == [(8, 1)]
     assert 'label' not in effects[0]
+
+
+FOG = [(2, 2, 6, 6)]
+
+
+def _fx(shape, x, y, size_ft, angle=0):
+    return {'shape': shape, 'label': 'DM note', 'anchor_x': x, 'anchor_y': y,
+            'size_ft': size_ft, 'angle': angle}
+
+
+@pytest.mark.parametrize('effect, sent', [
+    (_fx('circle', 4, 4, 5), False),            # wholly under the cloud
+    (_fx('circle', 4, 4, 35), True),            # small fog in the middle of a big circle
+    (_fx('circle', 5.5, 4, 5), True),           # centre under fog, rim sticks out
+    (_fx('circle', 6.5, 4, 5), True),           # centre outside, part under fog
+    (_fx('square', 4, 4, 10), False),           # same size as the cloud
+    (_fx('square', 4, 4, 15), True),
+    (_fx('cone', 3, 4, 10, 0), False),          # tip and both far corners inside
+    (_fx('cone', 3, 4, 25, 0), True),           # reaches out of the cloud
+    (_fx('line', 2.5, 4, 15, 0), False),
+    (_fx('line', 2.5, 4, 15, 90), True),        # turned: runs out of the bottom
+    (_fx('circle', 10, 10, 5), True),           # nowhere near fog
+])
+def test_effect_is_dropped_only_when_wholly_under_fog(effect, sent):
+    out = table._table_effects([effect], FOG)
+    assert (len(out) == 1) is sent
+    assert all('label' not in e for e in out)
+
+
+def test_touching_clouds_count_together():
+    two = [(2, 2, 4, 6), (4, 2, 6, 6)]
+    assert table._table_effects([_fx('circle', 4, 4, 5)], two) == []
+    assert len(table._table_effects([_fx('circle', 4, 4, 5)], two[:1])) == 1
+
+
+def test_no_fog_sends_every_effect_and_never_a_cloud():
+    out = table._table_effects([_fx('circle', 4, 4, 5), _fx('cloud', 0, 0, 20)], [])
+    assert [e['shape'] for e in out] == ['circle']
 
 
 def test_obs_map_state_still_carries_effect_labels(client, fog_with_effects):
@@ -813,3 +870,110 @@ def test_displays_reports_a_local_window_that_survived_a_restart(client, dm_toke
 def test_displays_does_not_claim_a_window_another_box_opened(client, dm_token, launcher_stub, monkeypatch):
     monkeypatch.setattr(_td, 'status', lambda: {'open': True, 'url': 'http://192.168.9.60:8086/ttrpg/table?t=a'})
     assert client.get('/ttrpg/table/displays', headers=auth(dm_token)).json()['open_on'] is None
+
+
+def test_title_card_shows_only_the_sessions_own_art(client, live_map, monkeypatch):
+    from models.ttrpg import tblSessions
+    sess = tblSessions.query.filter_by(status='active').first()
+    saved = {'obs_title_image': 'shared.jpg'}
+    monkeypatch.setattr(table, 'appsettingGet', lambda k, d=None: saved.get(k, d))
+    monkeypatch.setattr(obs, '_title_payload', lambda s: {'image_url': '/x/art.jpg', 'campaign': 'C', 'session': 'S'})
+    assert table._table_title(sess) == {'image_url': '', 'campaign': 'C', 'session': 'S'}
+    saved[f'obs_title_image:s{sess.session_id}'] = 'own.jpg'
+    assert table._table_title(sess)['image_url'] == '/x/art.jpg'
+    assert table._table_title(None)['image_url'] == ''
+
+
+# --- 3D: the DM's camera on the table -----------------------------------------------------
+
+POSE = {'x': 5.0, 'y': 3.0, 'z': 6.0, 'yaw': 0.5, 'pitch': -0.3}
+
+
+def _send3d(client, token, map_id=9101, pose=POSE, follow=False):
+    body = {'map_id': map_id, 'mode': '3d', 'pose': pose, 'follow': follow}
+    return client.post('/ttrpg/table/view', content=json.dumps(body),
+                       headers={**auth(token), 'Content-Type': 'application/json'})
+
+
+def test_3d_view_is_stored_with_its_pose(client, dm_token, live_map_with_plan):
+    r = _send3d(client, dm_token)
+    assert r.status_code == 200, r.text
+    view = _read(client)
+    assert view['mode'] == '3d' and view['pose'] == POSE
+    table._view = None                                   # a restart reads it back
+    assert _read(client)['pose'] == POSE
+
+
+def test_3d_follow_is_not_persisted(client, dm_token, live_map_with_plan):
+    assert _send3d(client, dm_token, follow=True).status_code == 200
+    assert json.loads(appsettingGet('table_view') or '{}').get('mode') != '3d'
+
+
+@pytest.mark.parametrize('pose', [None, {}, {'x': 1, 'y': 1, 'z': 1, 'yaw': 0}, 'here',
+                                  {'x': 'a', 'y': 1, 'z': 1, 'yaw': 0, 'pitch': 0},
+                                  {'x': float('inf'), 'y': 1, 'z': 1, 'yaw': 0, 'pitch': 0}])
+def test_3d_bad_pose_is_refused(client, dm_token, live_map_with_plan, pose):
+    before = _read(client)
+    r = _send3d(client, dm_token, pose=pose)
+    assert r.status_code == 400 and r.json()['code'] == 'bad_pose'
+    assert _read(client) == before
+
+
+def test_3d_needs_a_floor_plan(client, dm_token, live_map):
+    r = _send3d(client, dm_token)
+    assert r.status_code == 400 and r.json()['code'] == 'no_3d'
+
+
+def test_3d_pose_is_kept_near_the_map(client, dm_token, live_map_with_plan):
+    far = {'x': 1e9, 'y': -1e9, 'z': -1e9, 'yaw': 7.0, 'pitch': 9.0}
+    pose = _send3d(client, dm_token, pose=far).json()['pose']
+    assert abs(pose['x']) < 1000 and abs(pose['y']) < 1000 and abs(pose['z']) < 1000
+    assert -3.15 < pose['yaw'] < 3.15 and pose['pitch'] <= 1.5708
+
+
+def test_a_stored_3d_view_without_a_pose_loads_blank(client, live_map_with_plan):
+    appsettingSet('table_view', json.dumps({'map_id': 9101, 'mode': '3d', 'seq': 4}))
+    table._view = None
+    assert _read(client)['mode'] == 'blank'
+
+
+def test_activating_a_map_leaves_3d_for_the_whole_map(client, dm_token, live_map_with_plan, other_map):
+    _send3d(client, dm_token)
+    r = client.post(f'/ttrpg/battlemap/{other_map.map_id}/activate', headers=auth(dm_token))
+    assert r.status_code == 200
+    view = _read(client)
+    assert view['mode'] == 'whole' and 'pose' not in view
+
+
+def test_floorplan3d_keeps_the_plan_but_clips_at_fog(client, dm_token, plan_env):
+    plan = {'default_wall_height_ft': 12, 'elevations': [{'x': 0, 'y': 0, 'ft': 5}],
+            'walls': [{'x1': 0, 'y1': 5, 'x2': 8, 'y2': 5}],      # no `show`: 3D builds every wall
+            'doors': [{'x1': 2.5, 'y1': 4.5, 'x2': 3.5, 'y2': 4.5, 'id': 'hidden'},
+                      {'x1': 6, 'y1': 1, 'x2': 7, 'y2': 1, 'id': 'seen'}]}
+    plan_env.plan(9101, plan, version=2, doors=('hidden', 'seen'))
+    plan_env.fog(9101, 2, 4, size_ft=10)                          # covers x 2..4, y 4..6
+    assert _send3d(client, dm_token).status_code == 200
+    state = _state(client).json()
+    body = client.get(f'/ttrpg/table/floorplan3d?t={table.table_token()}&map_id=9101').json()
+    assert body['version'] == state['floorplan_key']
+    fp3 = body['floorplan']
+    assert [(w['x1'], w['x2']) for w in fp3['walls']] == [(0, 2), (4, 8)]
+    assert [d['id'] for d in fp3['doors']] == ['seen']
+    assert fp3['default_wall_height_ft'] == 12 and fp3['elevations'] == plan['elevations']
+    assert set(state['doors']) == {'seen'}                        # 3D: every door fog does not hide
+
+
+def test_floorplan3d_and_textures_need_the_token_and_the_live_map(client, dm_token, plan_env):
+    assert client.get('/ttrpg/table/floorplan3d?t=nope&map_id=9101').status_code == 403
+    assert client.get('/ttrpg/table/textures?t=nope').status_code == 403
+    assert client.get(f'/ttrpg/table/textures?t={table.table_token()}').json()['ok'] is True
+    plan_env.plan(9101, PLAN2)
+    plan_env.plan(9102, PLAN2)
+    assert _send3d(client, dm_token).status_code == 200
+    live = client.get(f'/ttrpg/table/floorplan3d?t={table.table_token()}&map_id=9101').json()
+    assert live['floorplan'] is not None
+    other = client.get(f'/ttrpg/table/floorplan3d?t={table.table_token()}&map_id=9102').json()
+    assert other['floorplan'] is None
+    table.clear_view()
+    blank = client.get(f'/ttrpg/table/floorplan3d?t={table.table_token()}&map_id=9101').json()
+    assert blank['floorplan'] is None

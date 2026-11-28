@@ -104,13 +104,13 @@ The view is one small record:
 { map_id, mode: "blank" | "whole" | "rect" | "auto", x1, y1, x2, y2, seq }   // rect in grid cells, floats
 ```
 
-- `auto` is tied to `map_id` like every other mode, so activating another map drops back to the title card until the DM chooses again.
+- `auto` is tied to `map_id` like every other mode. Activating another map carries Auto over to it (changed 2026-11-28, see below).
 - In `auto` the state payload also carries the fields the OBS 2D camera needs (last-moved token, zoom settings). The 2D camera code is part of what moves into the shared script.
 
 - Kept in memory in the server process (single uvicorn process).
 - Explicit actions (Send / Whole map / Blank) are also written to one appsetting, `table_view`, the same way `obs_look_at` is stored. Follow-mode updates stay in memory only, to avoid a DB write per pan.
-- If `map_id` is not the active map, the record is treated as blank. This is what holds the table on the title card after a map switch.
-- Activating a map (`map_activate` in `routers/battlemap.py`) also clears the record, so going A → B → A does not bring back A's old view. *My call.*
+- If `map_id` is not the active map, the record is treated as blank (for example after a session switch).
+- Activating a map (`map_activate` in `routers/battlemap.py`) shows that map on the table at once, like the OBS map: Whole map, or Auto if the table was in Auto. Changed 2026-11-28 at Eric's request; the first build held the title card until the DM pressed Send. *My call.*
 
 ### Server
 

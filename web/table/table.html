@@ -37,7 +37,7 @@
   #map-inner { position: absolute; left: 0; top: 0; transform-origin: 0 0;
                transition: transform 1100ms cubic-bezier(.22,.61,.36,1); }
   #map-bg, #map-video { position: absolute; inset: 0;
-              width: 100%; height: 100%; object-fit: fill; }
+              width: 100%; height: 100%; object-fit: cover; }  /* cover, like the DM's map: the picture keeps its shape and the grid sits on it the same way */
   #grid { position: absolute; inset: 0; pointer-events: none; opacity: .3; }
   #fp, #fx, #fog { position: absolute; inset: 0; pointer-events: none; overflow: visible; }
 
@@ -92,6 +92,10 @@
       <svg id="fog"></svg>
     </div>
   </div>
+  <!-- 3D: the DM's own camera, mirrored. The viewer always runs as a player. -->
+  <div id="bm3d-overlay" style="position:absolute;inset:0;display:none;background:#000;">
+    <canvas id="bm3d-canvas" style="width:100%;height:100%;display:block;"></canvas>
+  </div>
   <div id="title" class="fade">
     <img id="title-img" alt="" style="display:none;">
     <video id="title-vid" muted loop autoplay playsinline style="display:none;"></video>
@@ -135,6 +139,7 @@
   // ── title card (as showTitle in web/obs/map.html) ───────────────────────────
   let showing = 'title';
   function showTitle(t) {
+    hide3d();
     el('map-clip').style.opacity = '0';
     el('title').style.display = 'flex';
     el('title').style.opacity = '1';
@@ -152,7 +157,9 @@
       on.style.display = '';
     } else { on.removeAttribute('src'); on.style.display = 'none'; }
     el('title-campaign').textContent = (t && t.campaign) || '';
-    el('title-session').textContent = (t && t.session) || '';
+    // A session named like its campaign would print the same words twice.
+    const camp = ((t && t.campaign) || '').trim(), ses = ((t && t.session) || '').trim();
+    el('title-session').textContent = ses.toLowerCase() === camp.toLowerCase() ? '' : ses;
     if (showing !== 'title') {
       showing = 'title';
       // Nothing of the old map may linger in the page once it is hidden.
@@ -289,6 +296,7 @@
   let camCss = '';
 
   function showMap(d, v) {
+    hide3d();
     const fit = fitBox(d.cols, d.rows, W, H);
     const fresh = showing !== 'map' || d.map_id !== shownMap
       || fit.cell !== cell || d.cols !== cols || d.rows !== rows;
@@ -365,6 +373,107 @@
     }
   }
 
+  // ── 3D: the DM's camera, mirrored (viewer wiring as in web/obs/map.html) ─────
+  // The viewer is loaded the first time a 3D view arrives. It runs as a player
+  // (isDM false: solid fog, no peek) and takes no input; every view record
+  // carries the DM's camera pose and the viewer eases to it.
+  const THREE_URL = '/shared/three.min.js', BM3D_URL = '/shared/battlemap3d.js';
+  const FP3D_URL = url('floorplan3d'), TEX_URL = url('textures');
+  const b3 = {loading: false, ready: false, mapId: null, cfg: null, state: null, posed: false};
+  let texManifest = null;
+
+  function loadScript(src) {
+    return new Promise((res, rej) => {
+      const sc = document.createElement('script');
+      sc.src = src; sc.onload = res; sc.onerror = rej;
+      document.head.appendChild(sc);
+    });
+  }
+  function loadTexManifest() {
+    if (texManifest) return Promise.resolve(texManifest);
+    return getJson(TEX_URL).then(d => {
+      texManifest = {};
+      (d.textures || []).forEach(t => { texManifest[t.name] = t; });
+    }).catch(() => { texManifest = {}; });
+  }
+  // The viewer builds fog volumes from cloud effects; the server sends rects.
+  function cloudsFromFog(fog) {
+    return (fog || []).map((r, i) => ({
+      effect_id: 'fog' + i, shape: 'cloud', anchor_x: r.x1, anchor_y: r.y1,
+      size_ft: (r.x2 - r.x1) * 5, angle: (r.y2 - r.y1),
+      fill_color: '#000000', fill_opacity: 1,
+    }));
+  }
+  function b3Payload(d) {
+    return {
+      tokens: d.tokens || [],
+      effects: (d.effects || []).concat(cloudsFromFog(d.fog)),
+      doors: d.doors || {},
+      // The key, not the plain version: the 3D plan is clipped at the fog, so a
+      // fog change must refetch it too (the feed answers with the same key).
+      floorplan_version: d.floorplan_key || null,
+    };
+  }
+  function b3Config(d) {
+    return {
+      overlayEl: el('bm3d-overlay'),
+      gridCols: d.cols, gridRows: d.rows,
+      bgUrl: d.is_video ? '' : d.bg_url,
+      bgVideoEl: d.is_video ? el('map-video') : null,
+      floorplanUrl: FP3D_URL + '&map_id=' + encodeURIComponent(d.map_id),
+      isDM: false,
+      isMyToken: () => false,
+      autoAim: false,
+      quality: Q.get('quality') || null,      // ?quality=low|medium|high
+      resolveTexture: name => (texManifest && texManifest[name]) || null,
+      onDoorToggle: null,
+      getState: () => b3.state,
+    };
+  }
+
+  function show3d(d, v) {
+    const entering = showing !== '3d';
+    showing = '3d';
+    el('map-clip').style.opacity = '0';
+    el('bm3d-overlay').style.display = 'block';
+    // A video background is textured onto the 3D floor from this element.
+    if (d.is_video) {
+      const vid = el('map-video');
+      if (vid.getAttribute('src') !== d.bg_url) { vid.src = d.bg_url; vid.play().catch(() => {}); }
+    }
+    b3.state = b3Payload(d);
+    if (!b3.ready) {
+      if (b3.loading) return;
+      b3.loading = true;
+      loadScript(THREE_URL).then(() => loadScript(BM3D_URL)).then(loadTexManifest).then(() => {
+        b3.ready = true; b3.loading = false;
+        render();                             // open with whatever is current now
+      }).catch(err => { b3.loading = false; console.warn('table: 3D failed to load', err); });
+      return;
+    }
+    if (!b3.cfg) {
+      b3.cfg = b3Config(d); b3.mapId = d.map_id; b3.posed = false;
+      BM3D.open(b3.cfg);
+    } else if (b3.mapId !== d.map_id) {
+      // setMap, not close + open: only setMap reloads the floor art (see map.html).
+      b3.cfg = b3Config(d); b3.mapId = d.map_id; b3.posed = false;
+      BM3D.setMap({gridCols: d.cols, gridRows: d.rows, bgUrl: b3.cfg.bgUrl,
+                   bgVideoEl: b3.cfg.bgVideoEl, floorplanUrl: b3.cfg.floorplanUrl});
+      if (!BM3D.isOpen()) BM3D.open(b3.cfg);
+    } else if (!BM3D.isOpen()) {
+      BM3D.open(b3.cfg); b3.posed = false;
+    }
+    BM3D.onState(b3.state);
+    if (BM3D.setPose(v.pose, !b3.posed)) b3.posed = true;
+    if (entering) { el('title').style.opacity = '0'; el('title').style.display = 'none'; }
+  }
+
+  function hide3d() {
+    if (b3.ready && window.BM3D && BM3D.isOpen()) BM3D.close();
+    el('bm3d-overlay').style.display = 'none';
+    b3.posed = false;
+  }
+
   // ── what to show ────────────────────────────────────────────────────────────
   // The map is drawn only when the view and the state name the same live map;
   // anything else (blank, a map switch in flight, no active map) is the title card.
@@ -375,7 +484,7 @@
     try {
       const live = d && d.live && v && v.mode !== 'blank' && v.map_id != null && v.map_id === d.map_id;
       if (!live) { showTitle(d && d.title); return; }
-      showMap(d, v);
+      if (v.mode === '3d' && v.pose) show3d(d, v); else showMap(d, v);
     } catch (err) {
       console.warn('table: render failed, showing the title card', err);
       try { showTitle(d && d.title); } catch (e) {}

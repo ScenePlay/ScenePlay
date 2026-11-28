@@ -810,3 +810,17 @@ def player_2d_view(plan, fog):
         props = [p for p in plan.get('props') or []
                  if not any(a <= p['x'] <= c and b <= p['y'] <= d for a, b, c, d in fog)]
     return {'walls': walls, 'doors': doors, 'props': props}
+
+
+def player_3d_view(plan, fog):
+    """The floor plan the table screen may build in 3D: the whole plan (heights,
+    styles, elevations) with walls and doors clipped against the fog and props
+    under fog dropped, so nothing the fog hides is in what the page receives."""
+    out = dict(plan or {})
+    out['walls'] = [piece for w in out.get('walls') or [] for piece in _clip_segment(w, fog)]
+    out['doors'] = [piece for d in out.get('doors') or [] for piece in _clip_segment(d, fog)]
+    if out.get('props'):
+        out['props'] = [p for p in out['props']
+                        if not any(a <= p.get('x', 0) <= c and b <= p.get('y', 0) <= d
+                                   for a, b, c, d in fog)]
+    return out

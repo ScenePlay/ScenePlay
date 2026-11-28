@@ -33,6 +33,8 @@
     }
   }
 
+  const CONE_HALF_RAD = 26.57 * Math.PI / 180;   // same as the battle map (map.js)
+
   function drawEffects(host, effects, cell) {
     host.innerHTML = '';
     host.setAttribute('width', host.parentNode.clientWidth);
@@ -46,15 +48,21 @@
       } else if (e.shape === 'square') {
         shape = svg('rect', {x: px - dim, y: py - dim, width: dim * 2, height: dim * 2});
       } else if (e.shape === 'line') {
-        const th = (e.angle || 0) * Math.PI / 180;
-        shape = svg('rect', {x: px, y: py - cell / 4, width: dim, height: cell / 2,
-                             transform: `rotate(${e.angle || 0} ${px} ${py})`});
-        void th;
+        // One cell (5 ft) wide, like the DM's map.
+        const th = (e.angle || 0) * Math.PI / 180, hw = cell * 0.5;
+        const nx = -Math.sin(th), ny = Math.cos(th);
+        const ex = dim * Math.cos(th), ey = dim * Math.sin(th);
+        shape = svg('polygon', {points: [
+          [px + nx * hw, py + ny * hw], [px + ex + nx * hw, py + ey + ny * hw],
+          [px + ex - nx * hw, py + ey - ny * hw], [px - nx * hw, py - ny * hw],
+        ].map(p => p[0].toFixed(1) + ',' + p[1].toFixed(1)).join(' ')});
       } else if (e.shape === 'cone') {
-        const th = (e.angle || 0) * Math.PI / 180, spread = Math.PI / 6;
+        // A pie slice with the DM map's spread (width = length at the far end).
+        const th = (e.angle || 0) * Math.PI / 180, spread = CONE_HALF_RAD;
         const p1 = [px + dim * Math.cos(th - spread), py + dim * Math.sin(th - spread)];
         const p2 = [px + dim * Math.cos(th + spread), py + dim * Math.sin(th + spread)];
-        shape = svg('polygon', {points: `${px},${py} ${p1[0]},${p1[1]} ${p2[0]},${p2[1]}`});
+        shape = svg('path', {d: `M ${px.toFixed(1)} ${py.toFixed(1)} L ${p1[0].toFixed(1)} ${p1[1].toFixed(1)} `
+          + `A ${dim.toFixed(1)} ${dim.toFixed(1)} 0 0 1 ${p2[0].toFixed(1)} ${p2[1].toFixed(1)} Z`});
       }
       if (!shape) return;
       shape.setAttribute('fill', e.fill_color || '#ff4400');
