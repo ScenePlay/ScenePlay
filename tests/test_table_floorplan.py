@@ -1,4 +1,6 @@
 """player_2d_view: what the table screen may draw of a floor plan (pure)."""
+import json
+
 from ttrpg.floorplan import player_2d_view
 
 PLAN = {'walls': [{'x1': 0, 'y1': 0, 'x2': 4, 'y2': 0, 'show': True},
@@ -79,19 +81,51 @@ def test_empty_or_missing_plan():
     assert player_2d_view(None, []) == {'walls': [], 'doors': [], 'props': []}
 
 
-def test_player_3d_view_keeps_everything_but_what_fog_hides():
+def test_player_3d_view_sends_known_layers_cut_at_the_fog():
     from ttrpg.floorplan import player_3d_view
+    fog = [(6, 6, 9, 9)]
     plan = {'schema_version': 2, 'default_wall_height_ft': 12, 'wall_style': 'stone',
-            'elevations': [{'x': 0, 'y': 0, 'w': 2, 'h': 2, 'ft': 5}],
+            'sky': {'time': 'night'}, 'dm_notes': 'the vault is trapped', 'show_walls_2d': False,
             'walls': [{'x1': 5, 'y1': 7, 'x2': 8, 'y2': 7}, {'x1': 6.5, 'y1': 7, 'x2': 8, 'y2': 7}],
             'doors': [{'x1': 0, 'y1': 1, 'x2': 1, 'y2': 1, 'id': 'd1'},
                       {'x1': 7, 'y1': 8, 'x2': 8, 'y2': 8, 'id': 'd2'}],
-            'props': [{'x': 7, 'y': 7, 'type': 'chest'}, {'x': 1, 'y': 1, 'type': 'barrel'}]}
-    out = player_3d_view(plan, [(6, 6, 9, 9)])
-    assert [(w['x1'], w['x2']) for w in out['walls']] == [(5, 6)]     # hidden wall hides without `show`
+            'props': [{'x': 7, 'y': 7, 'type': 'chest'}, {'x': 1, 'y': 1, 'type': 'barrel'}],
+            'lights': [{'x': 7, 'y': 7, 'type': 'torch'}, {'x': 2, 'y': 2, 'type': 'lamp'}],
+            'elevations': [
+                {'x1': 4, 'y1': 6, 'x2': 8, 'y2': 9, 'floor_ft': -10, 'label': 'Spike pit'},
+                {'x1': 7, 'y1': 7, 'x2': 8, 'y2': 8, 'floor_ft': 5, 'label': 'Altar'},
+                {'shape': 'circle', 'cx': 5.5, 'cy': 5.5, 'r': 1, 'floor_ft': 3},
+                {'shape': 'circle', 'cx': 1, 'cy': 1, 'r': 1, 'floor_ft': 3, 'label': 'Dais'}],
+            'zones': [
+                {'id': 'z1', 'name': 'Secret vault', 'floor_texture': 'gold',
+                 'rects': [{'x1': 7, 'y1': 7, 'x2': 8, 'y2': 8}]},
+                {'id': 'z2', 'name': 'Hall', 'floor_texture': 'stone',
+                 'rects': [{'x1': 0, 'y1': 0, 'x2': 7, 'y2': 5}, {'x1': 5, 'y1': 5, 'x2': 7, 'y2': 7}]}]}
+    out = player_3d_view(plan, fog)
+    assert 'dm_notes' not in out and 'show_walls_2d' not in out          # unknown keys never pass
+    for k in ('schema_version', 'default_wall_height_ft', 'wall_style', 'sky'):
+        assert out[k] == plan[k]
+    assert [(w['x1'], w['x2']) for w in out['walls']] == [(5, 6)]         # no `show` needed in 3D
     assert [d['id'] for d in out['doors']] == ['d1']
     assert [p['type'] for p in out['props']] == ['barrel']
-    for k in ('schema_version', 'default_wall_height_ft', 'wall_style', 'elevations'):
-        assert out[k] == plan[k]
-    assert len(plan['walls']) == 2                                    # the stored plan is untouched
-    assert player_3d_view(plan, [])['walls'] == plan['walls']
+    assert [li['type'] for li in out['lights']] == ['lamp']
+    # the pit keeps only its part outside the fog; the altar and the round one touching fog go
+    assert [(e.get('x1'), e.get('y1'), e.get('x2'), e.get('y2'), e.get('cx')) for e in out['elevations']] == [
+        (4, 6, 6, 9, None), (None, None, None, None, 1)]
+    assert [z['id'] for z in out['zones']] == ['z2']
+    assert out['zones'][0]['rects'] == [{'x1': 0, 'y1': 0, 'x2': 7, 'y2': 5},
+                                        {'x1': 5, 'y1': 5, 'x2': 7, 'y2': 6},
+                                        {'x1': 5, 'y1': 6, 'x2': 6, 'y2': 7}]
+    assert 'label' not in json.dumps(out) and 'Secret' not in json.dumps(out) and 'Hall' not in json.dumps(out)
+    assert len(plan['walls']) == 2 and plan['zones'][0]['name'] == 'Secret vault'   # stored plan untouched
+
+
+def test_player_3d_view_without_fog_keeps_the_geometry():
+    from ttrpg.floorplan import player_3d_view
+    plan = {'walls': [{'x1': 0, 'y1': 0, 'x2': 3, 'y2': 0}],
+            'elevations': [{'x1': 1, 'y1': 1, 'x2': 2, 'y2': 2, 'floor_ft': 5, 'label': 'x'}],
+            'zones': [{'id': 'z', 'name': 'n', 'rects': [{'x1': 0, 'y1': 0, 'x2': 3, 'y2': 3}]}]}
+    out = player_3d_view(plan, [])
+    assert out['walls'] == plan['walls']
+    assert out['elevations'] == [{'x1': 1, 'y1': 1, 'x2': 2, 'y2': 2, 'floor_ft': 5}]
+    assert out['zones'] == [{'id': 'z', 'rects': plan['zones'][0]['rects']}]

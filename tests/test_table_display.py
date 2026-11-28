@@ -946,7 +946,7 @@ def test_activating_a_map_leaves_3d_for_the_whole_map(client, dm_token, live_map
 
 
 def test_floorplan3d_keeps_the_plan_but_clips_at_fog(client, dm_token, plan_env):
-    plan = {'default_wall_height_ft': 12, 'elevations': [{'x': 0, 'y': 0, 'ft': 5}],
+    plan = {'default_wall_height_ft': 12, 'elevations': [{'x1': 0, 'y1': 0, 'x2': 1, 'y2': 1, 'floor_ft': 5}],
             'walls': [{'x1': 0, 'y1': 5, 'x2': 8, 'y2': 5}],      # no `show`: 3D builds every wall
             'doors': [{'x1': 2.5, 'y1': 4.5, 'x2': 3.5, 'y2': 4.5, 'id': 'hidden'},
                       {'x1': 6, 'y1': 1, 'x2': 7, 'y2': 1, 'id': 'seen'}]}

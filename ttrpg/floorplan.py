@@ -812,15 +812,75 @@ def player_2d_view(plan, fog):
     return {'walls': walls, 'doors': doors, 'props': props}
 
 
+_PLAN_3D_KEYS = ('format', 'schema_version', 'grid', 'default_wall_height_ft', 'wall_style', 'sky')
+_FREE_TEXT = ('label', 'name')     # the DM's own notes on a region: never sent to players
+_MIN_SIDE = 0.01                   # cells; thinner leftovers of a cut rect are dropped
+
+
+def _rect_minus_fog(rect, fog):
+    """The parts of a rect dict (x1, y1, x2, y2) that no fog rect covers, each a
+    copy of the dict with new corners."""
+    todo = [(min(rect['x1'], rect['x2']), min(rect['y1'], rect['y2']),
+             max(rect['x1'], rect['x2']), max(rect['y1'], rect['y2']))]
+    for fx1, fy1, fx2, fy2 in fog:
+        nxt = []
+        for x1, y1, x2, y2 in todo:
+            if fx1 >= x2 or fx2 <= x1 or fy1 >= y2 or fy2 <= y1:
+                nxt.append((x1, y1, x2, y2))
+                continue
+            if fy1 > y1:
+                nxt.append((x1, y1, x2, fy1))                       # strip above the fog
+            if fy2 < y2:
+                nxt.append((x1, fy2, x2, y2))                       # strip below
+            top, bot = max(y1, fy1), min(y2, fy2)
+            if fx1 > x1:
+                nxt.append((x1, top, fx1, bot))                     # left of it
+            if fx2 < x2:
+                nxt.append((fx2, top, x2, bot))                     # right of it
+        todo = nxt
+    return [dict(rect, x1=x1, y1=y1, x2=x2, y2=y2) for x1, y1, x2, y2 in todo
+            if x2 - x1 >= _MIN_SIDE and y2 - y1 >= _MIN_SIDE]
+
+
+def _point_in_fog(item, fog):
+    x, y = item.get('x', 0), item.get('y', 0)
+    return any(a <= x <= c and b <= y <= d for a, b, c, d in fog)
+
+
+def _public(item):
+    return {k: v for k, v in item.items() if k not in _FREE_TEXT}
+
+
 def player_3d_view(plan, fog):
-    """The floor plan the table screen may build in 3D: the whole plan (heights,
-    styles, elevations) with walls and doors clipped against the fog and props
-    under fog dropped, so nothing the fog hides is in what the page receives."""
-    out = dict(plan or {})
-    out['walls'] = [piece for w in out.get('walls') or [] for piece in _clip_segment(w, fog)]
-    out['doors'] = [piece for d in out.get('doors') or [] for piece in _clip_segment(d, fog)]
-    if out.get('props'):
-        out['props'] = [p for p in out['props']
-                        if not any(a <= p.get('x', 0) <= c and b <= p.get('y', 0) <= d
-                                   for a, b, c, d in fog)]
+    """The floor plan the table screen may build in 3D. Built from a list of
+    known layers, never a copy of the plan, so nothing new reaches players by
+    default. Everything is cut at the fog: walls and doors are clipped, region
+    rects (elevations, zones) keep only their part outside it, round elevations
+    that touch it and lights / props under it are dropped. Free-text labels and
+    names are the DM's notes and are never included."""
+    plan = plan or {}
+    out = {k: plan[k] for k in _PLAN_3D_KEYS if k in plan}
+    out['walls'] = [piece for w in plan.get('walls') or [] for piece in _clip_segment(w, fog)]
+    out['doors'] = [piece for d in plan.get('doors') or [] for piece in _clip_segment(d, fog)]
+    out['props'] = [p for p in plan.get('props') or [] if not _point_in_fog(p, fog)]
+    out['lights'] = [li for li in plan.get('lights') or [] if not _point_in_fog(li, fog)]
+    elevations = []
+    for e in plan.get('elevations') or []:
+        e = _public(e)
+        if e.get('shape') == 'circle' or 'r' in e:
+            cx, cy, r = e.get('cx', 0), e.get('cy', 0), e.get('r', 0)
+            if not any(a < cx + r and c > cx - r and b < cy + r and d > cy - r for a, b, c, d in fog):
+                elevations.append(e)
+        elif all(k in e for k in ('x1', 'y1', 'x2', 'y2')):
+            elevations.extend(_rect_minus_fog(e, fog))
+    out['elevations'] = elevations
+    zones = []
+    for z in plan.get('zones') or []:
+        z = _public(z)
+        z['rects'] = [piece for r in z.get('rects') or []
+                      if all(k in r for k in ('x1', 'y1', 'x2', 'y2'))
+                      for piece in _rect_minus_fog(r, fog)]
+        if z['rects']:
+            zones.append(z)
+    out['zones'] = zones
     return out
