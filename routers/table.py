@@ -32,6 +32,7 @@ NO_STORE = 'no-store, no-cache, must-revalidate, max-age=0'
 MODES = ('blank', 'whole', 'rect', 'auto', '3d')
 POSE_KEYS = ('x', 'y', 'z', 'yaw', 'pitch')   # the DM's 3D camera, as BM3D.getPose() gives it
 REMOTE_TIMEOUT = 4
+TABLE_ROLLS = 5      # newest dice rolls sent with every /state
 _TOKEN_RE = re.compile(r'[0-9a-f]{32}')
 
 _lock = threading.Lock()
@@ -323,12 +324,15 @@ def table_state(t: str = ''):
     import routers.obs as obs
     sess = tblSessions.query.filter_by(status='active').first()
     bm = _active_map()
+    # Dice are not map data: the newest few go out in every answer, and the
+    # page pops up the ones it has not seen (same rolls the OBS feed shows).
+    rolls = obs._recent_rolls(TABLE_ROLLS)
     if bm is None or not bm.bg_image:
-        return {'live': False, 'title': _table_title(sess)}
+        return {'live': False, 'title': _table_title(sess), 'rolls': rolls}
     view = get_view()
     if view['mode'] == 'blank':
         # Nothing about the map leaves while the table shows the title card.
-        return {'live': False, 'title': _table_title(sess), 'view': view}
+        return {'live': False, 'title': _table_title(sess), 'view': view, 'rolls': rolls}
     from routers.battlemap import _collapse_state
     tokens, effects = obs._map_payload(bm)
     fog = obs._fog_rects(effects)
@@ -358,6 +362,7 @@ def table_state(t: str = ''):
         'doors': doors,
         'collapse': _collapse_state(bm),
         'view': view,
+        'rolls': rolls,
     }
     if view['mode'] == 'auto':
         through, pinned = obs._pick_through(bm, visible)

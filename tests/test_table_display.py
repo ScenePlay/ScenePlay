@@ -977,3 +977,32 @@ def test_floorplan3d_and_textures_need_the_token_and_the_live_map(client, dm_tok
     table.clear_view()
     blank = client.get(f'/ttrpg/table/floorplan3d?t={table.table_token()}&map_id=9101').json()
     assert blank['floorplan'] is None
+
+
+# --- dice rolls ------------------------------------------------------------------------
+
+@pytest.fixture()
+def some_rolls(client):
+    from models.ttrpg import tblDiceRolls
+    for i in range(7):
+        db.session.add(tblDiceRolls(char_name=f'Hero{i}', expression='1d20+5', label='Attack',
+                                    dice_json=json.dumps([20 if i == 6 else 3]), modifier=5,
+                                    total=25 if i == 6 else 8, rolled_at='2026-01-01 00:00:00'))
+    db.session.commit()
+    yield
+    db.session.rollback()
+    tblDiceRolls.query.filter(tblDiceRolls.char_name.like('Hero%')).delete(synchronize_session=False)
+    db.session.commit()
+
+
+def test_state_carries_the_newest_rolls_live_blank_and_idle(client, dm_token, live_map, some_rolls):
+    _send(client, dm_token, live_map.map_id)
+    live = _state(client).json()
+    assert live['live'] is True
+    assert [r['who'] for r in live['rolls']] == ['Hero2', 'Hero3', 'Hero4', 'Hero5', 'Hero6']
+    newest = live['rolls'][-1]
+    assert newest['total'] == 25 and newest['crit'] is True and newest['label'] == 'Attack'
+    assert set(newest) == {'id', 'who', 'label', 'expression', 'total', 'crit', 'fumble'}
+    table.clear_view()
+    blank = _state(client).json()
+    assert blank['live'] is False and blank['rolls'] == live['rolls']

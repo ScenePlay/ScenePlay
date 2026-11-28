@@ -76,6 +76,27 @@
                     letter-spacing: .02em; }
   #title-session { font-size: 1.9vw; opacity: .82; margin-top: .4vw; }
   .fade { transition: opacity .45s ease; }
+
+  /* Dice: a new roll pops up bottom right, then fades (look of web/obs/panel.html). */
+  #dice { position: absolute; right: 2vmin; bottom: 2vmin; z-index: 50;
+          display: flex; flex-direction: column; gap: 1.2vmin; align-items: flex-end;
+          pointer-events: none; }
+  .roll { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 2.4vmin;
+          align-items: center; min-width: 30vmin; max-width: 60vmin;
+          padding: 1.6vmin 2.2vmin; border-radius: 1.4vmin;
+          background: rgba(10,12,18,.88); border: 1px solid rgba(232,215,172,.35);
+          box-shadow: 0 .6vmin 2.4vmin rgba(0,0,0,.6);
+          transition: opacity .6s ease, transform .6s ease; }
+  .roll.in, .roll.out { opacity: 0; transform: translateY(1.5vmin); }
+  .roll-who { grid-column: 1; grid-row: 1; font-weight: 700; color: #e8d7ac;
+              font-size: 3.4vmin; line-height: 1.15;
+              white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .roll-what { grid-column: 1; grid-row: 2; font-size: 2.2vmin; opacity: .7;
+               white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .roll-total { grid-column: 2; grid-row: 1 / span 2; font-weight: 800;
+                font-size: 6.4vmin; line-height: 1; }
+  .roll.crit .roll-total { color: #7fd18a; }
+  .roll.fumble .roll-total { color: #e06666; }
 </style>
 </head>
 <body>
@@ -104,6 +125,7 @@
       <div id="title-session"></div>
     </div>
   </div>
+  <div id="dice"></div>
 </div>
 
 <script src="/obs/map_draw.js"></script>
@@ -474,6 +496,40 @@
     b3.posed = false;
   }
 
+  // ── dice: pop up each new roll, then fade ───────────────────────────────────
+  // Rolls already made when the page opens are not replayed: the first answer
+  // only sets the mark. Ids can go backwards (a restore), which resets the mark.
+  const DICE_HOLD_MS = 6000, DICE_MAX = 3;
+  let diceMark = null;
+  function showRolls(rolls) {
+    if (!Array.isArray(rolls)) return;
+    const top = rolls.reduce((m, r) => Math.max(m, Number(r.id) || 0), 0);
+    if (diceMark === null || top < diceMark) { diceMark = top; return; }
+    const fresh = rolls.filter(r => (Number(r.id) || 0) > diceMark);
+    diceMark = top;
+    const host = el('dice');
+    fresh.forEach(r => {
+      const row = document.createElement('div');
+      row.className = 'roll in' + (r.crit ? ' crit' : r.fumble ? ' fumble' : '');
+      const who = document.createElement('div');
+      who.className = 'roll-who'; who.textContent = r.who || '—';
+      const what = document.createElement('div');
+      what.className = 'roll-what';
+      what.textContent = [r.label, r.expression].filter(Boolean).join(' · ');
+      const total = document.createElement('div');
+      total.className = 'roll-total'; total.textContent = r.total;
+      row.append(who, what, total);
+      host.appendChild(row);                      // newest at the bottom, nearest the corner
+      void row.offsetWidth;
+      row.classList.remove('in');
+      setTimeout(() => {
+        row.classList.add('out');
+        setTimeout(() => row.remove(), 700);
+      }, DICE_HOLD_MS);
+    });
+    while (host.children.length > DICE_MAX) host.removeChild(host.firstChild);
+  }
+
   // ── what to show ────────────────────────────────────────────────────────────
   // The map is drawn only when the view and the state name the same live map;
   // anything else (blank, a map switch in flight, no active map) is the title card.
@@ -515,6 +571,7 @@
       if (!d || typeof d !== 'object') return;
       state = d;
       if (d.live && d.view) takeView(d.view, t);
+      try { showRolls(d.rolls); } catch (e) { console.warn('table: dice failed', e); }
       render();
     }).catch(() => {}).finally(() => {
       stateBusy = false;
