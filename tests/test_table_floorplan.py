@@ -129,3 +129,13 @@ def test_player_3d_view_without_fog_keeps_the_geometry():
     assert out['walls'] == plan['walls']
     assert out['elevations'] == [{'x1': 1, 'y1': 1, 'x2': 2, 'y2': 2, 'floor_ft': 5}]
     assert out['zones'] == [{'id': 'z', 'rects': plan['zones'][0]['rects']}]
+
+
+def test_player_3d_view_drops_a_turned_elevation_that_reaches_the_fog():
+    from ttrpg.floorplan import player_3d_view
+    fog = [(6, 0, 9, 9)]
+    long_thin = {'x1': 4.5, 'y1': 0, 'x2': 5.5, 'y2': 8, 'floor_ft': -10}   # x 4.5..5.5: clear of the fog
+    turned = dict(long_thin, rot=90)                                        # now spans x 1..9: under it
+    clear = {'x1': 1, 'y1': 1, 'x2': 2, 'y2': 3, 'floor_ft': 5, 'rot': 45}
+    out = player_3d_view({'elevations': [long_thin, turned, clear]}, fog)
+    assert out['elevations'] == [long_thin, clear]

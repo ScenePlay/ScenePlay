@@ -855,8 +855,8 @@ def player_3d_view(plan, fog):
     """The floor plan the table screen may build in 3D. Built from a list of
     known layers, never a copy of the plan, so nothing new reaches players by
     default. Everything is cut at the fog: walls and doors are clipped, region
-    rects (elevations, zones) keep only their part outside it, round elevations
-    that touch it and lights / props under it are dropped. Free-text labels and
+    rects (elevations, zones) keep only their part outside it, round or turned
+    elevations that touch it and lights / props under it are dropped. Free-text labels and
     names are the DM's notes and are never included."""
     plan = plan or {}
     out = {k: plan[k] for k in _PLAN_3D_KEYS if k in plan}
@@ -872,7 +872,20 @@ def player_3d_view(plan, fog):
             if not any(a < cx + r and c > cx - r and b < cy + r and d > cy - r for a, b, c, d in fog):
                 elevations.append(e)
         elif all(k in e for k in ('x1', 'y1', 'x2', 'y2')):
-            elevations.extend(_rect_minus_fog(e, fog))
+            if e.get('rot'):
+                # Turned about its centre: the corners no longer say where it
+                # lies, so it is all or nothing on the box the turned shape fits in.
+                import math
+                a = math.radians(e['rot'])
+                hw, hh = abs(e['x2'] - e['x1']) / 2, abs(e['y2'] - e['y1']) / 2
+                cx, cy = (e['x1'] + e['x2']) / 2, (e['y1'] + e['y2']) / 2
+                bw = hw * abs(math.cos(a)) + hh * abs(math.sin(a))
+                bh = hw * abs(math.sin(a)) + hh * abs(math.cos(a))
+                if not any(fa < cx + bw and fc > cx - bw and fb < cy + bh and fd > cy - bh
+                           for fa, fb, fc, fd in fog):
+                    elevations.append(e)
+            else:
+                elevations.extend(_rect_minus_fog(e, fog))
     out['elevations'] = elevations
     zones = []
     for z in plan.get('zones') or []:
