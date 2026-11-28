@@ -2183,6 +2183,16 @@ window.BM3D = (function () {
     // and the select handler produces strings — never compare strictly.
     if (view.kind === 'first' &&
         String(view.tokenId) === String(rec.tok.token_id)) return false;
+    // A mirrored camera standing in a character's shoes (the DM is looking
+    // through that character) must not stare at the inside of its medallion:
+    // hide whichever token the camera is standing in, as 'first' hides its own.
+    if (view.kind === 'pose' && poseTarget) {
+      var ps = Math.max(1, rec.tok.size_squares || 1);
+      var px = tokCol(rec.tok) + ps / 2, pz = tokRow(rec.tok) + ps / 2;
+      if (Math.abs(poseTarget.pos.x - px) < ps / 2 + 0.15 &&
+          Math.abs(poseTarget.pos.z - pz) < ps / 2 + 0.15 &&
+          poseTarget.pos.y < floorAt(px, pz) + 2.5) return false;
+    }
     if (playerFog() && fogRects.length) {
       var span = Math.max(1, rec.tok.size_squares || 1);
       if (inFog(tokCol(rec.tok) + span / 2, tokRow(rec.tok) + span / 2)) return false;
@@ -3537,6 +3547,7 @@ window.BM3D = (function () {
       camera.position.copy(poseTarget.pos);
       yaw = poseTarget.yaw; pitch = poseTarget.pitch;
     }
+    refreshTokenVisibility();   // the token the camera now stands in, if any
     return true;
   }
 
