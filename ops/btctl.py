@@ -1,0 +1,302 @@
+"""BlueZ control for the Bluetooth Speakers card: a thin, stateless wrapper over
+`bluetoothctl` in its non-interactive form
+
+    bluetoothctl [--agent <capability>] [--timeout <seconds>] <command> [args]
+
+(BlueZ 5.6x+; checked against 5.85). No settings and no audio in here — see
+integrations/bluetooth.py for the sequences and media/audio_out.py for sinks.
+
+Success is judged by asking BlueZ afterwards (`info`: Paired / Connected),
+never by the exit code: bluetoothctl's codes are unreliable and the server's
+SIGCHLD reaper can swallow them anyway. Every call has a timeout, and a MAC
+is validated before it gets anywhere near a command line.
+"""
+import os
+import re
+import shutil
+import subprocess
+
+MAC_RE = re.compile(r'^[0-9A-F]{2}(:[0-9A-F]{2}){5}$')
+_ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]|[\x01\x02\r]')
+_DEVICE = re.compile(r'^Device ([0-9A-F]{2}(?::[0-9A-F]{2}){5}) (.*)$')
+_A2DP_SINK = '0000110b'
+BAD_MAC = 'Pick a speaker first.'
+
+
+def valid_mac(s):
+    return isinstance(s, str) and bool(MAC_RE.match(s))
+
+
+def norm_mac(s):
+    s = str(s or '').strip().upper()
+    return s if MAC_RE.match(s) else None
+
+
+def _clean(text):
+    return _ANSI.sub('', text or '')
+
+
+def _default_run(argv, timeout, stdin=None):
+    """(rc, output). rc 124 = timed out, 127 = the tool is not installed."""
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, input=stdin,
+                           errors='replace')
+    except subprocess.TimeoutExpired:
+        return 124, ''
+    except (FileNotFoundError, PermissionError):
+        return 127, ''
+    except OSError:
+        return 1, ''
+    return p.returncode, _clean((p.stdout or '') + (p.stderr or ''))
+
+
+run = _default_run      # tests replace this
+
+
+def _ctl(*args, timeout=5, opts=()):
+    return run(['bluetoothctl', *opts, *args], timeout)
+
+
+def available():
+    if os.name == 'nt':
+        return False, ('Pair the speaker in Windows Settings and pick it as the Windows output. '
+                       'ScenePlay follows it.')
+    if not shutil.which('bluetoothctl'):
+        return False, 'Bluetooth tools (bluez) are not installed on this box.'
+    return True, ''
+
+
+def friendly_error(text, rc=0):
+    if rc == 124:
+        return 'Bluetooth did not answer in time.'
+    if rc == 127:
+        return 'Bluetooth tools are not installed on this box.'
+    t = text or ''
+    low = t.lower()
+    if 'not available' in low:
+        return 'The speaker was not found. Put it in pairing mode and try again.'
+    if any(k in t for k in ('AuthenticationFailed', 'AuthenticationCanceled', 'AuthenticationRejected')):
+        return 'The speaker refused to pair. Put it in pairing mode and try again.'
+    if any(k in low for k in ('br-connection', 'host is down', 'page-timeout')):
+        return 'The speaker did not answer. Is it switched on and in range?'
+    lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
+    return 'Bluetooth error: ' + (lines[-1][:120] if lines else 'no answer from the speaker')
+
+
+# ── adapter ───────────────────────────────────────────────────────────────────
+
+def parse_show(text):
+    m = re.search(r'^Controller ([0-9A-F:]{17})', text or '', re.M)
+    if not m:
+        return None
+    name = re.search(r'^\s*Alias: (.*)$', text, re.M) or re.search(r'^\s*Name: (.*)$', text, re.M)
+    return {'mac': m.group(1), 'name': name.group(1).strip() if name else '',
+            'powered': bool(re.search(r'^\s*Powered: yes', text, re.M))}
+
+
+def rfkill_blocked(root='/sys/class/rfkill'):
+    """True when a Bluetooth radio is soft-blocked (the 'airplane' switch)."""
+    try:
+        entries = sorted(os.listdir(root))
+    except OSError:
+        return False
+    for e in entries:
+        try:
+            with open(os.path.join(root, e, 'type'), encoding='ascii') as f:
+                if f.read().strip() != 'bluetooth':
+                    continue
+            with open(os.path.join(root, e, 'soft'), encoding='ascii') as f:
+                if f.read().strip() == '1':
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def has_radio(root='/sys/class/rfkill'):
+    try:
+        for e in os.listdir(root):
+            with open(os.path.join(root, e, 'type'), encoding='ascii') as f:
+                if f.read().strip() == 'bluetooth':
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def adapter():
+    """{'mac','name','powered','blocked'}; None when this box has no adapter.
+    A blocked radio hides the controller from BlueZ, so it is still reported
+    (powered False, blocked True) as long as the kernel lists a radio."""
+    blocked = rfkill_blocked()
+    rc, out = _ctl('show')
+    a = parse_show(out) if rc == 0 else None
+    if a is None:
+        return {'mac': '', 'name': '', 'powered': False, 'blocked': True} if blocked and has_radio() else None
+    a['blocked'] = blocked
+    return a
+
+
+def power_on():
+    if rfkill_blocked():
+        rc, _ = run(['rfkill', 'unblock', 'bluetooth'], 5)
+        if rc != 0 or rfkill_blocked():
+            run(['sudo', '-n', 'rfkill', 'unblock', 'bluetooth'], 8)
+        if rfkill_blocked():
+            return False, 'Could not switch the Bluetooth radio on (it is blocked by the system).'
+    rc, out = _ctl('power', 'on', timeout=10)
+    a = adapter()
+    if a and a['powered']:
+        return True, ''
+    if a is None:
+        return False, 'This box has no Bluetooth adapter.'
+    return False, friendly_error(out, rc)
+
+
+# ── devices ───────────────────────────────────────────────────────────────────
+
+def parse_devices(text):
+    found = []
+    for line in (text or '').splitlines():
+        m = _DEVICE.match(line.strip('\n'))
+        if m:
+            found.append({'mac': m.group(1), 'name': m.group(2)})
+    return found
+
+
+def parse_info(text):
+    """The `info <mac>` block as a dict, or None when BlueZ does not know it."""
+    m = re.search(r'^Device ([0-9A-F]{2}(?::[0-9A-F]{2}){5})(?: \(|\s*$)', text or '', re.M)
+    if not m:
+        return None
+
+    def field(key):
+        f = re.search(r'^\s*' + key + r': (.*)$', text, re.M)
+        return f.group(1).strip() if f else ''
+
+    rssi = None
+    r = field('RSSI')
+    if r:
+        paren = re.search(r'\((-?\d+)\)', r)
+        try:
+            rssi = int(paren.group(1)) if paren else int(r)
+        except ValueError:
+            rssi = None
+    return {
+        'mac': m.group(1),
+        'name': field('Alias') or field('Name'),
+        'paired': field('Paired') == 'yes',
+        'trusted': field('Trusted') == 'yes',
+        'connected': field('Connected') == 'yes',
+        'icon': field('Icon'),
+        'uuids': [u.lower() for u in re.findall(r'^\s*UUID: .*\(([0-9a-fA-F-]{36})\)', text, re.M)],
+        'rssi': rssi,
+    }
+
+
+def is_audio(info):
+    return bool(info) and (info['icon'].startswith('audio-')
+                           or any(u.startswith(_A2DP_SINK) for u in info['uuids']))
+
+
+def _unnamed(info):
+    name = (info.get('name') or '').strip()
+    return not name or name.upper().replace('-', ':') == info['mac']
+
+
+def info(mac):
+    mac = norm_mac(mac)
+    if not mac:
+        return None
+    rc, out = _ctl('info', mac)
+    return parse_info(out) if rc == 0 else None
+
+
+def _infos(macs):
+    out = []
+    for mac in macs:
+        i = info(mac)
+        if i:
+            out.append(i)
+    return out
+
+
+def paired():
+    """Paired audio devices. `devices Paired` is BlueZ 5.65+; older builds
+    only have `paired-devices`."""
+    rc, out = _ctl('devices', 'Paired')
+    devs = parse_devices(out) if rc == 0 else []
+    if not devs:
+        rc, out = _ctl('paired-devices')
+        devs = parse_devices(out) if rc == 0 else []
+    return [i for i in _infos(d['mac'] for d in devs) if i['paired'] and is_audio(i)]
+
+
+def _discover(seconds):
+    _ctl('scan', 'on', timeout=seconds + 5, opts=('--timeout', str(int(seconds))))
+
+
+def scan(seconds=10):
+    """Audio devices in range that have a name, strongest signal first."""
+    _discover(seconds)
+    rc, out = _ctl('devices')
+    if rc != 0:
+        return []
+    found = [i for i in _infos(d['mac'] for d in parse_devices(out)) if is_audio(i) and not _unnamed(i)]
+    found.sort(key=lambda i: (i['rssi'] is None, -(i['rssi'] or 0), i['name'].lower()))
+    return found
+
+
+# ── actions ───────────────────────────────────────────────────────────────────
+
+def pair(mac):
+    mac = norm_mac(mac)
+    if not mac:
+        return False, BAD_MAC
+    i = info(mac)
+    if i is None:                      # BlueZ forgets unpaired devices ~30 s after a scan
+        _discover(6)
+        i = info(mac)
+    if i is None:
+        return False, friendly_error('not available')
+    out, rc = '', 0
+    if not i['paired']:
+        rc, out = _ctl('pair', mac, timeout=35, opts=('--agent', 'NoInputNoOutput', '--timeout', '30'))
+        i = info(mac)
+    if not (i and i['paired']) and 'AlreadyExists' not in out:
+        return False, friendly_error(out, rc)
+    _ctl('trust', mac)
+    return True, ''
+
+
+def connect(mac, timeout=15):
+    mac = norm_mac(mac)
+    if not mac:
+        return False, BAD_MAC
+    rc, out = _ctl('connect', mac, timeout=timeout + 5, opts=('--timeout', str(int(timeout))))
+    i = info(mac)
+    if i and i['connected']:
+        return True, ''
+    return False, friendly_error(out, rc)
+
+
+def disconnect(mac):
+    mac = norm_mac(mac)
+    if not mac:
+        return False, BAD_MAC
+    rc, out = _ctl('disconnect', mac, timeout=10)
+    i = info(mac)
+    if i is None or not i['connected']:
+        return True, ''
+    return False, friendly_error(out, rc)
+
+
+def remove(mac):
+    mac = norm_mac(mac)
+    if not mac:
+        return False, BAD_MAC
+    rc, out = _ctl('remove', mac, timeout=10)
+    i = info(mac)
+    if i is None or not i['paired']:
+        return True, ''
+    return False, friendly_error(out, rc)

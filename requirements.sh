@@ -14,6 +14,21 @@ sudo apt-get -y install sqlite3
 # pactl: relay_audio_stream's pulse backend (works against pipewire-pulse too;
 # desktop images ship it, Lite/server images don't)
 sudo apt-get -y install pulseaudio-utils
+# Bluetooth speakers (Utilities -> Bluetooth Speakers): bluez for pairing, and
+# the Bluetooth plugin of whichever sound service this box ALREADY runs. A
+# sound service is never installed here: on a Lite image mpv plays straight to
+# ALSA, adding one would change how HDMI audio behaves, and the card simply
+# reports "not available" there.
+sudo apt-get -y install bluez
+if dpkg -s pipewire >/dev/null 2>&1; then
+    sudo apt-get -y install libspa-0.2-bluetooth
+elif dpkg -s pulseaudio >/dev/null 2>&1; then
+    sudo apt-get -y install pulseaudio-module-bluetooth
+else
+    printf "No PipeWire / PulseAudio on this box: Bluetooth speakers will show as not available.\n"
+fi
+sudo usermod -aG bluetooth "$USER" || true
+sudo rfkill unblock bluetooth 2>/dev/null || true
 # requests for SYSTEM python3: sceneplay_watchdog_service.py runs outside the
 # venv (systemd user service), and Lite images don't ship python3-requests
 sudo apt-get -y install python3-requests

@@ -360,6 +360,24 @@ after boot it opens its own **open** Wi-Fi network called **`ScenePlay-XXXX`**.
   installer, or on an existing box: `sudo bash ~/ScenePlay/supportFiles/setupNetwatch.sh`
   (`--force` for a non-Pi Linux box). Service: `systemctl status sceneplay_netwatch`.
 
+### Bluetooth speakers (Linux / Raspberry Pi)
+
+Play the table's music and scene video through a Bluetooth speaker, set up from the browser.
+
+1. Open **Utilities → Bluetooth Speakers** (DM login).
+2. If it says Bluetooth is switched off, press **Turn Bluetooth on**.
+3. Put the speaker in pairing mode (usually: hold its Bluetooth button until it blinks).
+4. Press **Scan for speakers**, then **Pair** next to it. It starts playing through it right away.
+
+- **Play through** lists every audio output on the box (HDMI, headphone jack, the speaker). Pick one at any time.
+- The speaker reconnects by itself after a restart or when it is switched back on. **Disconnect** stops that
+  until you press **Connect** again.
+- If the speaker drops out, the sound falls back to another output and returns when the speaker does.
+- **Remote players and OBS are not affected** by any of this: they hear the stream, not the room's speaker.
+- Scanning can cause a short Wi-Fi stutter on a Raspberry Pi, so avoid it while a stream is live.
+- Needs a desktop sound service (PipeWire or PulseAudio). A Lite image without one shows "Not available".
+- **Windows:** pair the speaker in Windows Settings and pick it as the Windows output. ScenePlay follows it.
+
 ### Multi-server & discovery
 `GET /api/server-info` fingerprints a ScenePlay box (name, version,
 capabilities). *Utilities → Ping Network* scans the LAN for other ScenePlay

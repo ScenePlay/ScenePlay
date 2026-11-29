@@ -182,6 +182,7 @@ def create_app(testing=False):
     _include_optional(app, 'routers.producer')
     _include_optional(app, 'routers.table')
     _include_optional(app, 'routers.network')
+    _include_optional(app, 'routers.bluetooth')
 
     @app.get('/api/v1/health')
     async def health():

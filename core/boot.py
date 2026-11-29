@@ -214,6 +214,14 @@ def start_integrations():
 
     _backfill_artists_async()
 
+    try:
+        # Bluetooth speaker watcher: reconnects the chosen speaker and keeps
+        # the room's sound on a real output. Never allowed to stop a boot.
+        import integrations.bluetooth as _bluetooth
+        _bluetooth.start()
+    except Exception as exc:
+        print('Bluetooth speaker watcher not started: %s' % exc)
+
     if appsettingGet('relay_enabled', '0') == '1':
         import integrations.relay_guard as relay_guard
         if relay_guard.tripped():
@@ -264,7 +272,8 @@ def start_integrations():
 
 def stop_integrations():
     for mod, fn in (('relay_receiver', 'stop'), ('relay_ws', 'stop'), ('obs_ws', 'stop'),
-                    ('routers.obs', 'stop_feed_watch'), ('routers.obs', '_cancel_return')):
+                    ('routers.obs', 'stop_feed_watch'), ('routers.obs', '_cancel_return'),
+                    ('integrations.bluetooth', 'stop')):
         try:
             m = sys.modules.get(mod)
             if m is not None:

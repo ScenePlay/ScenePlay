@@ -6,6 +6,7 @@ import { api, ApiError } from '../../../api.js';
 import { toast } from '../../../ui/toast.js';
 import { store } from '../../../store.js';
 import { mountNetwork } from './network.js';
+import { mountBluetooth } from './bluetooth.js';
 
 export const title = 'Utilities';
 
@@ -91,6 +92,7 @@ function page(d) {
       <input type="password" id="restart-sudo" autocomplete="new-password" class="form-control" placeholder="sudo password (optional)" style="max-width:260px;"></div>
     <button type="button" class="btn btn-danger" id="restart-computer" title="Requires a DM login">Restart Computer</button><br><br>`)}
   ${card('Network & Hotspot', html`<div id="net-card"><p style="font-size:.85em;color:var(--sp-muted);">Loading…</p></div>`, 'net-card-wrap')}
+  ${card('Bluetooth Speakers', html`<div id="bt-card"><p style="font-size:.85em;color:var(--sp-muted);">Loading…</p></div>`, 'bt-card-wrap')}
   ${card('Access Control', html`
     <p style="font-size:.85em;color:var(--sp-muted);margin:6px 0;">Controls who can open the ScenePlay pages: the playback controls, the campaign / scene / media tables, and this Utilities page. The TTRPG player pages are never restricted.</p>
     ${isDm ? html`<label style="display:block;margin:6px 0;"><input type="checkbox" id="dm-only" ${d.dm_only_sceneplay ? 'checked' : ''}> <b>DM-only ScenePlay</b> — only DM logins can use the ScenePlay controls and tables.</label>`
@@ -151,6 +153,7 @@ export async function mount(outlet, ctx) {
   const d = await api.get('/api/v1/utilities');
   render(outlet, page(d));
   mountNetwork(outlet.querySelector('#net-card'), ctx, !!d.is_dm).catch(e => console.error('network card', e));
+  mountBluetooth(outlet.querySelector('#bt-card'), ctx, !!d.is_dm).catch(e => console.error('bluetooth card', e));
   const $ = s => outlet.querySelector(s);
   const act = async (path, body, opts) => { const r = await api.post(path, body || null, opts); if (r && r.message) toast.success(r.message); return r; };
 
