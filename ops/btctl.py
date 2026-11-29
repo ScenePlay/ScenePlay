@@ -15,7 +15,9 @@ import os
 import re
 import shutil
 import subprocess
+import time
 
+_sleep = time.sleep
 MAC_RE = re.compile(r'^[0-9A-F]{2}(:[0-9A-F]{2}){5}$')
 _ANSI = re.compile(r'\x1b\[[0-9;?]*[A-Za-z]|[\x01\x02\r]')
 _DEVICE = re.compile(r'^Device ([0-9A-F]{2}(?::[0-9A-F]{2}){5}) (.*)$')
@@ -36,18 +38,25 @@ def _clean(text):
     return _ANSI.sub('', text or '')
 
 
-def _default_run(argv, timeout, stdin=None):
-    """(rc, output). rc 124 = timed out, 127 = the tool is not installed."""
+def tool_env():
+    """English, dot-decimal output whatever the box's language: the parsers
+    (and `pactl subscribe` matching, and pactl's JSON) depend on it."""
+    return dict(os.environ, LC_ALL='C', LANGUAGE='C')
+
+
+def _default_run(argv, timeout, stdin=None, stderr=True):
+    """(rc, output). rc 124 = timed out, 127 = the tool is not installed.
+    stderr=False returns stdout alone (for output that is parsed as data)."""
     try:
         p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, input=stdin,
-                           errors='replace')
+                           errors='replace', env=tool_env())
     except subprocess.TimeoutExpired:
         return 124, ''
     except (FileNotFoundError, PermissionError):
         return 127, ''
     except OSError:
         return 1, ''
-    return p.returncode, _clean((p.stdout or '') + (p.stderr or ''))
+    return p.returncode, _clean((p.stdout or '') + ((p.stderr or '') if stderr else ''))
 
 
 run = _default_run      # tests replace this
@@ -144,10 +153,13 @@ def power_on():
             run(['sudo', '-n', 'rfkill', 'unblock', 'bluetooth'], 8)
         if rfkill_blocked():
             return False, 'Could not switch the Bluetooth radio on (it is blocked by the system).'
-    rc, out = _ctl('power', 'on', timeout=10)
-    a = adapter()
-    if a and a['powered']:
-        return True, ''
+    rc, out, a = 0, '', None
+    for _ in range(8):                 # the controller takes a moment to reappear after an unblock
+        rc, out = _ctl('power', 'on', timeout=10)
+        a = adapter()
+        if a and a['powered']:
+            return True, ''
+        _sleep(0.5)
     if a is None:
         return False, 'This box has no Bluetooth adapter.'
     return False, friendly_error(out, rc)
@@ -170,9 +182,13 @@ def parse_info(text):
     if not m:
         return None
 
-    def field(key):
-        f = re.search(r'^\s*' + key + r': (.*)$', text, re.M)
-        return f.group(1).strip() if f else ''
+    def field(key, last=True):
+        # A device chooses its own name, and a name with a line break in it
+        # could fake the fields printed after it. Name / Alias come first, so
+        # they take the FIRST match; every state field takes the LAST one,
+        # which is the line BlueZ itself printed.
+        f = re.findall(r'^\s*' + key + r': (.*)$', text, re.M)
+        return (f[-1] if last else f[0]).strip() if f else ''
 
     rssi = None
     r = field('RSSI')
@@ -184,7 +200,7 @@ def parse_info(text):
             rssi = None
     return {
         'mac': m.group(1),
-        'name': field('Alias') or field('Name'),
+        'name': field('Alias', last=False) or field('Name', last=False),
         'paired': field('Paired') == 'yes',
         'trusted': field('Trusted') == 'yes',
         'connected': field('Connected') == 'yes',

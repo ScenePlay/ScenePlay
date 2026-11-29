@@ -108,8 +108,6 @@ def api_output(data: dict = Depends(json_body), user=Depends(require_dm)):
 @router.post('/api/v1/bluetooth/settings')
 def api_settings(data: dict = Depends(json_body), user=Depends(require_dm)):
     _need_writes()
-    s = bluetooth.load_settings()
     if 'auto_reconnect' in data:
-        s['auto_reconnect'] = bool(data['auto_reconnect'])
-        bluetooth.save_settings(s)
-    return {'auto_reconnect': s['auto_reconnect']}
+        _done(bluetooth.set_auto_reconnect(data['auto_reconnect']))     # under the lock: no lost update
+    return {'auto_reconnect': bluetooth.load_settings()['auto_reconnect']}

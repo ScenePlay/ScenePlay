@@ -38,8 +38,8 @@ NO_SOUND_SERVICE = 'This box has no desktop sound service (PipeWire or PulseAudi
 _lock = threading.Lock()        # one Bluetooth operation at a time (requests + watcher)
 _stop = threading.Event()
 _threads = []
-_guard_timer = None
-_guard_lock = threading.Lock()
+_dirty = threading.Event()      # "the sound server changed something": run the guard
+_guard_mutex = threading.Lock() # one guard at a time (two could both re-load the mirror)
 _retry = {'at': 0.0, 'delay': TICK}
 
 
@@ -142,6 +142,21 @@ def _locked(fn):
     return wrapper
 
 
+def _apply_output():
+    """Make the default output and the mirror match "Play through", when that
+    output is present. Covers a speaker that reconnected by itself, a sound
+    server that jumped onto it uninvited, and a sink that showed up late. A box
+    whose DM never chose an output (output == '') is left alone."""
+    want = load_settings()['output']
+    if not want or want not in [o['name'] for o in audio_out.outputs()]:
+        return False
+    if audio_out.default_sink() != want:
+        if not audio_out.set_default(want)[0]:
+            return False
+    audio_out.move_mirror(want)
+    return True
+
+
 def _use_speaker(mac, wait, sleep, make_output):
     ok, err = btctl.connect(mac) if make_output else btctl.connect(mac, timeout=8)
     if not ok:
@@ -153,14 +168,9 @@ def _use_speaker(mac, wait, sleep, make_output):
         sink = audio_out.sink_for_mac(mac)
     s = load_settings()
     if make_output is None:
-        # the watcher: only take the output back if the speaker WAS the output
-        make_output = s['output'] in ('', sink) and sink is not None
-        if not make_output:
-            if sink and audio_out.default_sink() == sink and s['output']:
-                # the sound server jumped onto the reconnected speaker by itself
-                if audio_out.set_default(s['output'])[0]:
-                    audio_out.move_mirror(s['output'])
-            return True, ''
+        # the watcher: the speaker is back, "Play through" decides what plays
+        _apply_output()
+        return True, ''
     if sink is None:
         return False, NO_SINK
     ok, err = audio_out.set_default(sink)
@@ -240,6 +250,12 @@ def power_on():
     return btctl.power_on()
 
 
+@_locked
+def set_auto_reconnect(on):
+    _update(auto_reconnect=bool(on))
+    return True, ''
+
+
 def scan():
     """(devices, '') or (None, error)."""
     if not writes_allowed():
@@ -259,24 +275,37 @@ def scan():
 # ── watcher ───────────────────────────────────────────────────────────────────
 
 def _guard():
-    """Default output and mirror both on a real output. Never raises."""
-    try:
-        audio_out.guard_default(prefer=load_settings()['output'] or None)
-        return audio_out.guard_mirror()
-    except Exception as exc:
-        log.warning('bluetooth audio guard failed: %s', exc)
-        return 'none'
+    """Keep the capture sink from being the default or the mirror's target.
+    One at a time; never raises."""
+    with _guard_mutex:
+        try:
+            audio_out.guard_default(prefer=load_settings()['output'] or None)
+            return audio_out.guard_mirror()
+        except Exception as exc:
+            log.warning('bluetooth audio guard failed: %s', exc)
+            return 'none'
 
 
 def _guard_soon():
-    """Debounced _guard(): the sound server fires a burst of events."""
-    global _guard_timer
-    with _guard_lock:
-        if _guard_timer is not None and _guard_timer.is_alive():
-            return
-        _guard_timer = threading.Timer(0.3, _guard)
-        _guard_timer.daemon = True
-        _guard_timer.start()
+    """Ask for a guard pass. An event that lands WHILE a pass is running is
+    not lost: the flag stays set and the loop runs once more after it."""
+    _dirty.set()
+
+
+def _guard_once(settle=0.3):
+    """Wait for a request, let the burst of events settle, run one pass."""
+    if not _dirty.wait(1):
+        return False
+    if _stop.wait(settle):
+        return False
+    _dirty.clear()
+    _guard()
+    return True
+
+
+def _guard_loop():
+    while not _stop.is_set():
+        _guard_once()
 
 
 def tick():
@@ -286,16 +315,17 @@ def tick():
             return
         _guard()
         s = load_settings()
-        if not (s['auto_reconnect'] and s['speaker_mac']) or s['paused']:
-            return
-        if not btctl.available()[0]:
-            return
         if not _lock.acquire(blocking=False):
             return
         try:
+            if not (s['auto_reconnect'] and s['speaker_mac']) or s['paused'] or not btctl.available()[0]:
+                _apply_output()
+                return
             i = btctl.info(s['speaker_mac'])
             if not (i and i['paired']) or i['connected']:
                 _retry.update(at=0.0, delay=TICK)
+                if i and i['connected']:
+                    _apply_output()     # it came back by itself: re-point default + mirror
                 return
             # Paging a speaker that is switched off keeps the radio busy (a Pi
             # shares it with Wi-Fi), so back off instead of trying every pass.
@@ -339,7 +369,8 @@ def start():
         return
     _stop.clear()
     del _threads[:]
-    for name, target in (('bluetooth-watch', _watch_loop), ('bluetooth-audio-guard', _subscribe_loop)):
+    for name, target in (('bluetooth-watch', _watch_loop), ('bluetooth-audio-events', _subscribe_loop),
+                         ('bluetooth-audio-guard', _guard_loop)):
         t = threading.Thread(target=target, name=name, daemon=True)
         t.start()
         _threads.append(t)

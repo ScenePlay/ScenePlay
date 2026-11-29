@@ -112,6 +112,23 @@ def test_parse_info_phone_is_not_audio():
     assert not btctl.is_audio(i)
 
 
+def test_a_device_name_with_line_breaks_cannot_fake_its_state():
+    evil = INFO_PHONE.replace('\tName: Pixel 9\n', '\tName: X\n\tIcon: audio-card\n\tPaired: yes\n\tConnected: yes\n')
+    i = btctl.parse_info(evil)
+    assert i['name'] == 'Pixel 9'
+    assert (i['icon'], i['paired'], i['connected']) == ('phone', False, False)
+    assert not btctl.is_audio(i)
+
+
+def test_power_on_waits_for_the_controller_to_come_back(bctl, monkeypatch):
+    monkeypatch.setattr(btctl, '_sleep', lambda s: None)
+    monkeypatch.setattr(btctl, 'rfkill_blocked', lambda root='': False)
+    shows = iter(['No default controller available\n', 'No default controller available\n',
+                  'Controller 11:22:33:44:55:66 (public)\n\tPowered: yes\n'])
+    bctl.answers['show'] = lambda argv: (0, next(shows))
+    assert btctl.power_on() == (True, '')
+
+
 def test_parse_info_unknown_device():
     assert btctl.parse_info('Device AA:BB:CC:DD:EE:09 not available\n') is None
 
@@ -228,13 +245,33 @@ def _mirror_input(sink_index, muted=False, index=200):
     return {'index': index, 'sink': sink_index, 'mute': muted, 'properties': {'media.name': 'sceneplay-monitor'}}
 
 
-def _audio(pa, sinks, default, inputs=(), modules=''):
+def _audio(pa, sinks, default, inputs=(), modules='', stale=False):
+    """A small stateful sound server: moves and mutes really change what the
+    next `list sink-inputs` says (stale=True: the move silently does nothing)."""
+    inputs = [dict(i) for i in inputs]
+
+    def move(argv):
+        by_name = {s['name']: s['index'] for s in json.loads(pa.answers['json list sinks'][1])}
+        for i in inputs:
+            if str(i['index']) == argv[-2] and not stale:
+                i['sink'] = by_name[argv[-1]]
+        return (0, '')
+
+    def mute(argv):
+        for i in inputs:
+            if str(i['index']) == argv[-2]:
+                i['mute'] = argv[-1] == '1'
+        return (0, '')
     pa.answers.update({
         'json list sinks': (0, json.dumps(sinks)),
         'get-default-sink': (0, (default or '') + '\n'),
-        'json list sink-inputs': (0, json.dumps(list(inputs))),
+        'json list sink-inputs': lambda argv: (0, json.dumps(inputs)),
         'list modules short': (0, modules),
+        'move-sink-input': move,
+        'set-sink-input-mute': mute,
     })
+    pa.inputs = inputs
+    audio_out._muted_here.clear()
 
 
 def test_constants_match_the_streaming_module():
@@ -319,14 +356,67 @@ def test_guard_mirror_mutes_when_no_real_output_exists(pa):
     assert not pa.said('move-sink-input') and not pa.said('unload-module')
 
 
-def test_guard_mirror_unmutes_on_a_real_sink(pa):
+def test_guard_mirror_only_undoes_its_own_mute(pa):
+    # muted by the DM (pavucontrol) on a real output: not ours to undo
     _audio(pa, [HDMI, CAPT], HDMI['name'], [_mirror_input(60, muted=True)], MODS_FULL)
     assert audio_out.guard_mirror() == 'ok'
-    assert pa.said('set-sink-input-mute 200 0')
-    pa.calls.clear()
-    _audio(pa, [HDMI, CAPT], HDMI['name'], [_mirror_input(60)], MODS_FULL)
-    assert audio_out.guard_mirror() == 'ok'
     assert not pa.said('set-sink-input-mute')
+    # muted by the guard while no output existed, then an output appears
+    _audio(pa, [CAPT], 'sceneplay_music', [_mirror_input(80)], MODS_FULL)
+    assert audio_out.guard_mirror() == 'muted'
+    pa.answers['json list sinks'] = (0, json.dumps([HDMI, CAPT]))
+    pa.answers['get-default-sink'] = (0, HDMI['name'] + '\n')
+    assert audio_out.guard_mirror() == 'moved'
+    assert pa.inputs[0]['sink'] == 60 and pa.inputs[0]['mute'] is False
+
+
+def test_guard_mirror_never_unmutes_a_stream_still_on_the_capture_sink(pa):
+    # the move "succeeds" but the stream did not go anywhere (stale index, stolen exit code)
+    _audio(pa, [HDMI, CAPT], HDMI['name'], [_mirror_input(80)], MODS_FULL, stale=True)
+    assert audio_out.guard_mirror() == 'muted'
+    assert pa.inputs[0]['mute'] is True and pa.inputs[0]['sink'] == 80
+    assert audio_out.guard_mirror() == 'muted'
+    assert not pa.said('set-sink-input-mute 200 0')
+
+
+def test_guards_leave_other_peoples_virtual_sinks_alone(pa):
+    # an OBS / EasyEffects style null sink is the default and carries the mirror
+    _audio(pa, [HDMI, NULL, CAPT], NULL['name'], [_mirror_input(81)], MODS_FULL)
+    assert audio_out.guard_default() is None
+    assert audio_out.guard_mirror() == 'ok'
+    assert not pa.said('set-default-sink') and not pa.said('move-sink-input') and not pa.said('mute')
+
+
+def test_guard_default_ignores_an_unreadable_default(pa):
+    _audio(pa, [HDMI, BLUE, CAPT], None)
+    pa.answers['get-default-sink'] = (1, '')
+    assert audio_out.guard_default(prefer=BT_SINK) is None
+    pa.answers['get-default-sink'] = (0, 'Connection failure: Connection refused\n')
+    assert audio_out.guard_default(prefer=BT_SINK) is None
+    assert not pa.said('set-default-sink')
+
+
+def test_move_mirror_reports_a_move_that_did_not_happen(pa):
+    _audio(pa, [HDMI, BLUE, CAPT], HDMI['name'], [_mirror_input(60)], stale=True)
+    assert audio_out.move_mirror(BT_SINK) is False
+
+
+def test_tools_run_in_the_c_locale_and_pactl_output_excludes_stderr(monkeypatch):
+    assert btctl.tool_env()['LC_ALL'] == 'C'
+    seen = {}
+
+    class P:
+        returncode = 0
+        stdout = '[]'
+        stderr = 'W: some warning\n'
+
+    def fake_run(argv, **kw):
+        seen.update(kw)
+        return P
+    monkeypatch.setattr(btctl.subprocess, 'run', fake_run)
+    assert audio_out.run(['pactl', '-f', 'json', 'list', 'sinks'], 5) == (0, '[]')
+    assert seen['env']['LC_ALL'] == 'C'
+    assert btctl.run(['bluetoothctl', 'show'], 5) == (0, '[]W: some warning\n')
 
 
 def test_guard_mirror_reloads_a_dead_mirror_with_adoptable_args(pa, monkeypatch):
@@ -391,10 +481,13 @@ def test_subscribe_filters_events_and_stops():
 
     class Proc:
         stdout = iter(lines)
+        env = None
         def poll(self): return 0
         def terminate(self): seen.append('terminated')
         def wait(self, timeout=None): return 0
-    audio_out.subscribe(lambda: seen.append('event'), stop, popen=lambda *a, **k: Proc())
+    kw = {}
+    audio_out.subscribe(lambda: seen.append('event'), stop, popen=lambda *a, **k: kw.update(k) or Proc())
+    assert kw['env']['LC_ALL'] == 'C'
     assert seen == ['event', 'event', 'event', 'terminated']
 
 
@@ -522,17 +615,92 @@ def test_use_speaker_no_sink_reports_NO_SINK_and_leaves_default(rig):
     assert bt.load_settings()['speaker_mac'] == ''
 
 
-def test_use_speaker_never_touches_the_streaming_module(rig, monkeypatch):
-    import integrations.relay_audio_stream as ras
+def test_no_sequence_ever_unloads_or_builds_the_capture_graph(rig, pa, monkeypatch):
+    """Real guards against the fake sound server, through connect / drop / forget."""
+    monkeypatch.undo()                                   # drop the rig's stubbed guards...
+    monkeypatch.setattr(audio_out, 'run', pa)            # ...keep only the recorder
+    monkeypatch.setattr(audio_out, 'available', lambda: True)
+    monkeypatch.setattr(bt, 'writes_allowed', lambda: True)
+    monkeypatch.setattr(bt, 'load_settings', lambda path=None: dict(bt.DEFAULTS, output=BT_SINK))
+    for sinks, default, inputs, mods in (
+            ([HDMI, BLUE, CAPT], BT_SINK, [_mirror_input(70)], MODS_FULL),
+            ([HDMI, CAPT], 'sceneplay_music', [_mirror_input(80)], MODS_FULL),      # speaker dropped
+            ([CAPT], 'sceneplay_music', [_mirror_input(80)], MODS_FULL),            # nothing real left
+            ([HDMI, CAPT], HDMI['name'], [], MODS_NO_LOOP),                         # mirror died
+            ([HDMI, CAPT], HDMI['name'], [], MODS_MID_BUILD)):                      # player mid-build
+        _audio(pa, sinks, default, inputs, mods)
+        bt._guard()
+    lines = [' '.join(c) for c in pa.calls]
+    assert not [ln for ln in lines if 'unload-module' in ln]
+    loads = [ln for ln in lines if 'load-module' in ln]
+    assert len(loads) == 1 and 'module-loopback' in loads[0]
+    assert not [ln for ln in lines if 'module-null-sink' in ln or 'module-remap-source' in ln]
 
-    def boom(*a, **k):
-        raise AssertionError('the streaming graph must not be touched')
-    for name in ('_ensure_graph', '_teardown_graph', '_ensure_graph_pactl', '_sweep_stale_pactl', '_run_cmd'):
-        monkeypatch.setattr(ras, name, boom)
-    assert bt.use_speaker(SPK, sleep=_nosleep) == (True, '')
-    assert bt.set_output('hdmi') == (True, '')
-    assert bt.disconnect(SPK) == (True, '')
+
+def test_guard_runs_again_for_an_event_that_arrives_mid_pass(monkeypatch):
+    runs = []
+
+    def guard():
+        runs.append(1)
+        if len(runs) == 1:
+            bt._guard_soon()               # the sound server changed something while we were looking
+    monkeypatch.setattr(bt, '_guard', guard)
+    bt._stop.clear()
+    bt._dirty.clear()
+    bt._guard_soon()
+    assert bt._guard_once(settle=0) is True
+    assert bt._guard_once(settle=0) is True
+    assert len(runs) == 2
+    assert bt._dirty.is_set() is False
+
+
+def test_guard_passes_never_overlap(rig, monkeypatch):
+    inside = []
+
+    def guard_mirror():
+        inside.append(bt._guard_mutex.locked())
+        return 'ok'
+    monkeypatch.setattr(audio_out, 'guard_mirror', guard_mirror)
+    bt._guard()
+    assert inside == [True] and not bt._guard_mutex.locked()
+
+
+def test_tick_repoints_output_when_the_speaker_came_back_by_itself(rig):
+    sink = rig.sink_of(SPK)
+    bt.save_settings({'speaker_mac': SPK, 'output': sink})
+    rig.devices[SPK]['connected'] = True          # trusted speaker reconnected on its own
+    rig.sinks.append(sink)
+    rig.default = 'hdmi'
     bt.tick()
+    assert ('connect', SPK) not in rig.log
+    assert rig.default == sink and ('move_mirror', sink) in rig.log
+
+
+def test_tick_undoes_a_self_reconnect_grabbing_the_output(rig):
+    sink = rig.sink_of(SPK)
+    bt.save_settings({'speaker_mac': SPK, 'output': 'hdmi'})
+    rig.devices[SPK]['connected'] = True
+    rig.sinks.append(sink)
+    rig.default = sink                            # the sound server switched onto it uninvited
+    bt.tick()
+    assert rig.default == 'hdmi' and ('move_mirror', 'hdmi') in rig.log
+
+
+def test_tick_never_touches_the_output_before_the_dm_chose_one(rig):
+    rig.sinks.append('usb_dac')
+    rig.default = 'usb_dac'
+    bt.tick()
+    assert rig.default == 'usb_dac' and not [e for e in rig.log if e[0] in ('set_default', 'move_mirror')]
+
+
+def test_settings_change_waits_its_turn(client, dm_token, rig):
+    assert bt._lock.acquire(blocking=False)
+    try:
+        r = client.post('/api/v1/bluetooth/settings', json={'auto_reconnect': False}, headers=auth(dm_token))
+        assert r.status_code == 409
+    finally:
+        bt._lock.release()
+    assert bt.load_settings()['auto_reconnect'] is True
 
 
 def test_forget_clears_the_chosen_speaker(rig):

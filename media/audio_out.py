@@ -19,13 +19,18 @@ import os
 import shutil
 import subprocess
 
-from ops.btctl import _default_run
+from ops.btctl import _default_run, tool_env
 
 CAPTURE_SINK = 'sceneplay_music'
 CAPTURE_SOURCE = 'sceneplay_music_src'
 MIRROR_TAG = 'sceneplay-monitor'
 
-run = _default_run      # tests replace this
+def _stdout_run(argv, timeout, stdin=None):
+    return _default_run(argv, timeout, stdin, stderr=False)     # pactl output is parsed: never mix warnings in
+
+
+run = _stdout_run       # tests replace this
+_muted_here = set()     # mirror stream indexes this module muted (only those are ever unmuted)
 
 
 def _pactl(*args, timeout=5):
@@ -137,16 +142,16 @@ def sink_for_mac(mac, sinks=None):
 
 
 def guard_default(prefer=None):
-    """Keep the default on a real output. Returns the sink it switched to, or
-    None when nothing had to change (or nothing real exists)."""
-    sinks = all_sinks()
-    real = [s for s in sinks if s['real']]
+    """Never leave the capture sink as the default output. Acts ONLY when the
+    default is exactly that sink: an unreadable default, or somebody's own
+    virtual sink, is none of this module's business. Returns the sink it
+    switched to, else None."""
+    if default_sink() != CAPTURE_SINK:
+        return None
+    real = [s for s in all_sinks() if s['real']]
     if not real:
         return None
-    cur = default_sink()
     names = [s['name'] for s in real]
-    if cur in names:
-        return None
     if prefer in names:
         pick = prefer
     else:
@@ -196,12 +201,18 @@ def move_mirror(sink):
     if m is None or m['index'] is None:
         return False
     if m['sink'] != sink:
-        rc, _ = _pactl('move-sink-input', str(m['index']), sink)
-        if rc != 0:
+        _pactl('move-sink-input', str(m['index']), sink)
+        m = _mirror_of(_inputs(), sinks)        # judge by where it is now, not by an exit code
+        if m is None or m['sink'] != sink:
             return False
-    if m['muted']:
-        _pactl('set-sink-input-mute', str(m['index']), '0')
+    _unmute_ours(m)
     return True
+
+
+def _unmute_ours(m):
+    if m['muted'] and m['index'] in _muted_here:
+        _pactl('set-sink-input-mute', str(m['index']), '0')
+    _muted_here.discard(m['index'])
 
 
 def _mirror_missing_from_complete_graph():
@@ -238,18 +249,25 @@ def guard_mirror():
     m = _mirror_of(_inputs(), sinks)
     if m is not None and m['index'] is not None:
         idx = str(m['index'])
-        if m['real']:
-            if m['muted']:
-                _pactl('set-sink-input-mute', idx, '0')
+        if m['sink'] != CAPTURE_SINK:
+            # On a real output, on someone's own virtual sink, or between
+            # sinks: leave it. Only a mute THIS module set is undone.
+            if m['real']:
+                _unmute_ours(m)
             return 'ok'
         if target:
-            rc, _ = _pactl('move-sink-input', idx, target)
-            if rc == 0:
-                _pactl('set-sink-input-mute', idx, '0')
+            _pactl('move-sink-input', idx, target)
+            now = _mirror_of(_inputs(), sinks)
+            if now is not None and now['real']:
+                # it was looping on the capture sink: any mute on it was ours
+                if now['muted']:
+                    _pactl('set-sink-input-mute', str(now['index']), '0')
+                _muted_here.discard(now['index'])
                 return 'moved'
         # nowhere real to play: silence it so the stream cannot feed itself
         if not m['muted']:
             _pactl('set-sink-input-mute', idx, '1')
+        _muted_here.add(m['index'])
         return 'muted'
     if target and _mirror_missing_from_complete_graph():
         rc, _ = _pactl('load-module', 'module-loopback', f'source={CAPTURE_SINK}.monitor',
@@ -264,7 +282,8 @@ def subscribe(on_event, stop, popen=subprocess.Popen):
     playback stream or the server (default sink) changes. Returns when pactl
     exits or `stop` is set."""
     try:
-        proc = popen(['pactl', 'subscribe'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        proc = popen(['pactl', 'subscribe'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                     env=tool_env())
     except OSError:
         return
     try:

@@ -145,6 +145,16 @@ Known effect, accepted: the Bluetooth delay (about 0.1–0.25 s) applies only to
 | DM presses Disconnect | Auto-reconnect pauses for that speaker until the DM presses Connect. Survives a restart. |
 | DM presses Connect on a second paired speaker | That one becomes the chosen speaker and the output. |
 
+### Changes after the code review (2026-11-29)
+
+- The guards act **only** on the capture sink by name. A DM's own virtual sink (OBS routing, EasyEffects) as default or mirror target is left alone, and so is an unreadable default.
+- A mute is undone only if this feature set it.
+- Guard passes never overlap, and an event that arrives during a pass triggers one more pass (no 30 s gap).
+- A move is judged by re-reading where the stream is, not by the exit code.
+- Tools run with `LC_ALL=C` so parsing works on non-English boxes; `pactl` warnings are kept out of parsed output.
+- Once the DM has chosen an output, "Play through" is the authority: each watcher pass re-points the default and the mirror to it when it is present (covers a speaker that reconnects by itself). A box where no output was ever chosen is never touched.
+- A device name containing line breaks cannot fake its paired / connected state.
+
 ### Boxes with no sound service
 
 - A Pi Lite image can run mpv straight to ALSA with no PipeWire / PulseAudio. Bluetooth audio cannot work there.
