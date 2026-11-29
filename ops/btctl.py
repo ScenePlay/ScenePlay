@@ -62,16 +62,28 @@ def _default_run(argv, timeout, stdin=None, stderr=True):
 run = _default_run      # tests replace this
 
 
-def _default_session(steps, timeout=45):
+_OTHER_LINK = re.compile(r'Device ([0-9A-F]{2}(?::[0-9A-F]{2}){5}) Connected: yes')
+MAX_YES = 2     # prompts answered per session: one passkey confirmation, one service authorisation
+
+
+def _default_session(steps, timeout=45, mac=None):
     """Drive ONE interactive bluetoothctl through `steps` = [(command, done_regex)]
     and return everything it printed.
 
     Pairing needs this: bluetoothctl's one-shot form has no working agent, and
     many speakers (Sonos among them) ask the host to confirm a passkey. A
-    speaker has no screen to compare it with, so every "(yes/no)" prompt is
-    answered yes — the same trust level as "just works" pairing, and only ever
-    for a device the DM picked. Each step waits for its done_regex (or its
-    share of the timeout) before the next command is sent. Linux only."""
+    speaker has no screen to compare it with, so its "(yes/no)" prompt is
+    answered yes — the same trust level as "just works" pairing.
+
+    bluetoothctl's prompt does not say WHICH device is asking, so the answer
+    is yes only while nothing suggests it could be another one: at most
+    MAX_YES prompts per session, and never once any device other than `mac`
+    has connected during it. Anything else is answered no. The agent is
+    registered for this session only and is never made the default agent, so
+    it is not offered pairing requests that other devices start.
+
+    Each step waits for its done_regex (or its share of the timeout) before
+    the next command is sent. Linux only."""
     import select
     try:
         proc = subprocess.Popen(['bluetoothctl', '--agent', 'NoInputNoOutput'], stdin=subprocess.PIPE,
@@ -82,6 +94,7 @@ def _default_session(steps, timeout=45):
         return 1, ''
     out, rc = '', 0
     fd = proc.stdout.fileno()
+    guard = {'yes': 0, 'foreign': False}
 
     def send(line):
         try:
@@ -106,8 +119,12 @@ def _default_session(steps, timeout=45):
             text = _clean(chunk.decode('utf-8', 'replace'))
             out += text
             seen += text
+            if any(m != mac for m in _OTHER_LINK.findall(text)):
+                guard['foreign'] = True
             if '(yes/no)' in seen:
-                send('yes')
+                ok = bool(mac) and not guard['foreign'] and guard['yes'] < MAX_YES
+                guard['yes'] += 1
+                send('yes' if ok else 'no')
                 seen = seen.replace('(yes/no)', '')
             if until is not None and re.search(until, seen):
                 return True
@@ -361,7 +378,7 @@ def pair(mac):
         if i['connected']:             # a half-open link from an earlier attempt blocks pairing
             _ctl('disconnect', mac, timeout=10)
         rc, out = session([('pair ' + mac, r'Pairing successful|Failed to pair|not available|AlreadyExists')],
-                          timeout=40)
+                          timeout=40, mac=mac)
         i = info(mac)
     if not (i and i['paired']) and 'AlreadyExists' not in out:
         return False, friendly_error(out, rc)
@@ -376,7 +393,7 @@ def connect(mac, timeout=15):
     # through a session: it returns the moment BlueZ answers (the one-shot form
     # sits out its whole --timeout) and can answer a speaker's authorisation prompt
     rc, out = session([('connect ' + mac, r'Connection successful|Failed to connect|not available')],
-                      timeout=timeout)
+                      timeout=timeout, mac=mac)
     i = info(mac)
     if i and i['connected']:
         return True, ''

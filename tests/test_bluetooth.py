@@ -71,7 +71,7 @@ def bctl(monkeypatch):
     monkeypatch.setattr(btctl, 'run', r)
     # interactive sessions (pair / connect) land in the same recorder
     monkeypatch.setattr(btctl, 'session',
-                        lambda steps, timeout=45: r(['bluetoothctl', 'session', *steps[0][0].split()], timeout))
+                        lambda steps, timeout=45, mac=None: r(['bluetoothctl', 'session', *steps[0][0].split()], timeout))
     monkeypatch.setattr(btctl, 'available', lambda: (True, ''))
     return r
 
@@ -246,9 +246,38 @@ def test_session_answers_the_passkey_prompt_like_a_sonos_asks_it(monkeypatch):
             return 'Pairing successful\n'
     ctl = FakeCtl(script)
     monkeypatch.setattr(btctl.subprocess, 'Popen', lambda *a, **k: ctl)
-    rc, out = btctl._default_session([('pair ' + SPK, r'Pairing successful|Failed to pair')], timeout=10)
+    rc, out = btctl._default_session([('pair ' + SPK, r'Pairing successful|Failed to pair')], timeout=10, mac=SPK)
     assert rc == 0 and 'Pairing successful' in out
     assert ctl.got == ['pair ' + SPK, 'yes', 'quit']
+
+
+def test_session_refuses_a_prompt_once_another_device_has_connected(monkeypatch):
+    def script(line):
+        if line.startswith('pair '):
+            return (f'Attempting to pair\n[CHG] Device {PHONE} Connected: yes\n'
+                    '[agent] Confirm passkey 123456 (yes/no): ')
+        if line == 'no':
+            return 'Failed to pair: org.bluez.Error.AuthenticationRejected\n'
+    ctl = FakeCtl(script)
+    monkeypatch.setattr(btctl.subprocess, 'Popen', lambda *a, **k: ctl)
+    rc, out = btctl._default_session([('pair ' + SPK, r'Pairing successful|Failed to pair')], timeout=10, mac=SPK)
+    assert ctl.got == ['pair ' + SPK, 'no', 'quit'] and 'Failed to pair' in out
+
+
+def test_session_answers_only_a_couple_of_prompts_and_none_without_a_target(monkeypatch):
+    def script(line):
+        if line.startswith('pair ') or line in ('yes', 'no'):
+            return '[agent] Confirm passkey 000000 (yes/no): '
+    ctl = FakeCtl(script)
+    monkeypatch.setattr(btctl.subprocess, 'Popen', lambda *a, **k: ctl)
+    monkeypatch.setattr(btctl, 'max', lambda a, b: 1.5, raising=False)
+    btctl._default_session([('pair ' + SPK, r'Pairing successful')], timeout=1, mac=SPK)
+    answers = [g for g in ctl.got if g in ('yes', 'no')]
+    assert answers[:3] == ['yes', 'yes', 'no'] and 'yes' not in answers[2:]
+    ctl2 = FakeCtl(script)
+    monkeypatch.setattr(btctl.subprocess, 'Popen', lambda *a, **k: ctl2)
+    btctl._default_session([('pair ' + SPK, r'Pairing successful')], timeout=1)       # no mac given
+    assert 'yes' not in ctl2.got
 
 
 def test_session_times_out_on_a_speaker_that_never_answers(monkeypatch):
