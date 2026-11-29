@@ -69,6 +69,9 @@ class Runner:
 def bctl(monkeypatch):
     r = Runner()
     monkeypatch.setattr(btctl, 'run', r)
+    # interactive sessions (pair / connect) land in the same recorder
+    monkeypatch.setattr(btctl, 'session',
+                        lambda steps, timeout=45: r(['bluetoothctl', 'session', *steps[0][0].split()], timeout))
     monkeypatch.setattr(btctl, 'available', lambda: (True, ''))
     return r
 
@@ -161,6 +164,12 @@ def test_scan_filters_non_audio_unnamed_and_sorts_by_signal(bctl):
         'info AA:BB:CC:DD:EE:04': (0, unnamed)})
     found = btctl.scan(seconds=1)
     assert [d['mac'] for d in found] == [SPK, SPK2]
+    assert bctl.said('scan bredr') and not bctl.said('scan on')      # classic discovery: what speakers use
+
+
+def test_scan_falls_back_on_a_bluez_without_classic_only_scan(bctl):
+    bctl.answers['scan bredr'] = (0, 'Invalid argument bredr\n')
+    btctl.scan(seconds=1)
     assert bctl.said('scan on')
 
 
@@ -168,6 +177,86 @@ def test_pair_trusts_and_judges_by_info_not_exit_code(bctl):
     bctl.answers.update({'info ' + SPK: (0, INFO_SPEAKER), 'pair': (1, 'whatever the exit code says')})
     assert btctl.pair(SPK) == (True, '')
     assert bctl.said('trust ' + SPK)
+
+
+def test_pair_runs_in_a_session_and_drops_a_half_open_link_first(bctl):
+    state = {'paired': False, 'connected': True}
+
+    def info(argv):
+        t = INFO_SPEAKER.replace('Paired: yes', 'Paired: ' + ('yes' if state['paired'] else 'no'))
+        return (0, t.replace('Connected: yes', 'Connected: ' + ('yes' if state['connected'] else 'no')))
+
+    def pair(argv):
+        assert state['connected'] is False, 'pairing started on a half-open link'
+        state['paired'] = True
+        return (0, 'Pairing successful\n')
+
+    def disconnect(argv):
+        state['connected'] = False
+        return (0, '')
+    bctl.answers.update({'info ' + SPK: info, 'session pair': pair, 'disconnect ' + SPK: disconnect})
+    assert btctl.pair(SPK) == (True, '')
+    assert bctl.said('session pair ' + SPK) and bctl.said('trust ' + SPK)
+
+
+class FakeCtl:
+    """An interactive bluetoothctl: a pipe pair driven by a script thread."""
+    def __init__(self, script):
+        import os
+        self.out_r, self.out_w = os.pipe()
+        self.in_r, self.in_w = os.pipe()
+        self.stdout = os.fdopen(self.out_r, 'rb', buffering=0)
+        self.stdin = os.fdopen(self.in_w, 'wb', buffering=0)
+        self.got = []
+        self.t = threading.Thread(target=self._serve, args=(script,), daemon=True)
+        self.t.start()
+
+    def _serve(self, script):
+        import os
+        buf = b''
+        while True:
+            try:
+                chunk = os.read(self.in_r, 1024)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+            while b'\n' in buf:
+                line, buf = buf.split(b'\n', 1)
+                line = line.decode()
+                self.got.append(line)
+                reply = script(line)
+                if reply:
+                    os.write(self.out_w, reply.encode())
+                if line == 'quit':
+                    os.close(self.out_w)
+                    return
+
+    def poll(self): return None if self.t.is_alive() else 0
+    def wait(self, timeout=None): self.t.join(timeout); return 0
+    def kill(self): pass
+
+
+def test_session_answers_the_passkey_prompt_like_a_sonos_asks_it(monkeypatch):
+    def script(line):
+        if line.startswith('pair '):
+            return 'Attempting to pair\n\x1b[0;94m[agent]\x1b[0m Confirm passkey 033416 (yes/no): '
+        if line == 'yes':
+            return 'Pairing successful\n'
+    ctl = FakeCtl(script)
+    monkeypatch.setattr(btctl.subprocess, 'Popen', lambda *a, **k: ctl)
+    rc, out = btctl._default_session([('pair ' + SPK, r'Pairing successful|Failed to pair')], timeout=10)
+    assert rc == 0 and 'Pairing successful' in out
+    assert ctl.got == ['pair ' + SPK, 'yes', 'quit']
+
+
+def test_session_times_out_on_a_speaker_that_never_answers(monkeypatch):
+    ctl = FakeCtl(lambda line: 'Attempting to pair\n' if line.startswith('pair') else None)
+    monkeypatch.setattr(btctl.subprocess, 'Popen', lambda *a, **k: ctl)
+    monkeypatch.setattr(btctl, 'max', lambda a, b: 0.6, raising=False)      # shrink the per-step wait
+    rc, out = btctl._default_session([('pair ' + SPK, r'Pairing successful')], timeout=1)
+    assert rc == 124 and ctl.got[-1] == 'quit'
 
 
 def test_pair_failure_maps_error_and_does_not_trust(bctl):
@@ -188,9 +277,9 @@ def test_pair_scans_first_when_the_device_is_unknown(bctl):
     def scan(argv):
         state['seen'] = True
         return (0, '')
-    bctl.answers.update({'info ' + SPK: info, 'scan on': scan})
+    bctl.answers.update({'info ' + SPK: info, 'scan bredr': scan})
     assert btctl.pair(SPK) == (True, '')
-    assert bctl.said('scan on')
+    assert bctl.said('scan bredr')
 
 
 def test_connect_judged_by_info(bctl):
@@ -568,7 +657,7 @@ def rig(monkeypatch, tmp_path):
     monkeypatch.setattr(btctl, 'available', lambda: (True, ''))
     monkeypatch.setattr(btctl, 'adapter', lambda: {'mac': 'X', 'name': 'hci0', 'powered': True, 'blocked': False})
     monkeypatch.setattr(btctl, 'paired', lambda: [d for d in map(dict, r.devices.values()) if d['paired']])
-    monkeypatch.setattr(btctl, 'scan', lambda seconds=10: [dict(d) for d in r.devices.values()])
+    monkeypatch.setattr(btctl, 'scan', lambda seconds=12: [dict(d) for d in r.devices.values()])
     monkeypatch.setattr(btctl, 'power_on', lambda: (True, ''))
     monkeypatch.setattr(audio_out, 'available', lambda: True)
     monkeypatch.setattr(audio_out, 'sink_for_mac', r.sink_for_mac)

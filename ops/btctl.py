@@ -62,6 +62,81 @@ def _default_run(argv, timeout, stdin=None, stderr=True):
 run = _default_run      # tests replace this
 
 
+def _default_session(steps, timeout=45):
+    """Drive ONE interactive bluetoothctl through `steps` = [(command, done_regex)]
+    and return everything it printed.
+
+    Pairing needs this: bluetoothctl's one-shot form has no working agent, and
+    many speakers (Sonos among them) ask the host to confirm a passkey. A
+    speaker has no screen to compare it with, so every "(yes/no)" prompt is
+    answered yes — the same trust level as "just works" pairing, and only ever
+    for a device the DM picked. Each step waits for its done_regex (or its
+    share of the timeout) before the next command is sent. Linux only."""
+    import select
+    try:
+        proc = subprocess.Popen(['bluetoothctl', '--agent', 'NoInputNoOutput'], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=tool_env())
+    except (FileNotFoundError, PermissionError):
+        return 127, ''
+    except OSError:
+        return 1, ''
+    out, rc = '', 0
+    fd = proc.stdout.fileno()
+
+    def send(line):
+        try:
+            proc.stdin.write((line + '\n').encode())
+            proc.stdin.flush()
+        except OSError:
+            pass
+
+    def pump(until, seconds):
+        """Read until `until` matches the new output; answer prompts on the way."""
+        nonlocal out
+        seen, end = '', time.monotonic() + seconds
+        while time.monotonic() < end:
+            ready, _, _ = select.select([fd], [], [], 0.25)
+            if not ready:
+                if proc.poll() is not None:
+                    return False
+                continue
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                return False
+            text = _clean(chunk.decode('utf-8', 'replace'))
+            out += text
+            seen += text
+            if '(yes/no)' in seen:
+                send('yes')
+                seen = seen.replace('(yes/no)', '')
+            if until is not None and re.search(until, seen):
+                return True
+        return until is None
+    try:
+        pump(None, 1.0)                                # let it attach and register its agent
+        share = max(5.0, float(timeout) / max(1, len(steps)))
+        for command, done in steps:
+            send(command)
+            if not pump(done, share):
+                rc = 124
+                break
+        send('quit')
+    finally:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=3)
+    return rc, out
+
+
+session = _default_session      # tests replace this
+
+
 def _ctl(*args, timeout=5, opts=()):
     return run(['bluetoothctl', *opts, *args], timeout)
 
@@ -249,10 +324,16 @@ def paired():
 
 
 def _discover(seconds):
-    _ctl('scan', 'on', timeout=seconds + 5, opts=('--timeout', str(int(seconds))))
+    """Classic (BR/EDR) discovery: that is the Bluetooth speakers play audio
+    over. A mixed scan spends most of its time on low-energy beacons (every
+    Sonos sends one for its app) and can miss a speaker in pairing mode."""
+    opts = ('--timeout', str(int(seconds)))
+    rc, out = _ctl('scan', 'bredr', timeout=seconds + 5, opts=opts)
+    if 'Invalid' in out or 'Missing' in out:           # BlueZ too old for `scan bredr`
+        _ctl('scan', 'on', timeout=seconds + 5, opts=opts)
 
 
-def scan(seconds=10):
+def scan(seconds=12):
     """Audio devices in range that have a name, strongest signal first."""
     _discover(seconds)
     rc, out = _ctl('devices')
@@ -271,13 +352,16 @@ def pair(mac):
         return False, BAD_MAC
     i = info(mac)
     if i is None:                      # BlueZ forgets unpaired devices ~30 s after a scan
-        _discover(6)
+        _discover(8)
         i = info(mac)
     if i is None:
         return False, friendly_error('not available')
     out, rc = '', 0
     if not i['paired']:
-        rc, out = _ctl('pair', mac, timeout=35, opts=('--agent', 'NoInputNoOutput', '--timeout', '30'))
+        if i['connected']:             # a half-open link from an earlier attempt blocks pairing
+            _ctl('disconnect', mac, timeout=10)
+        rc, out = session([('pair ' + mac, r'Pairing successful|Failed to pair|not available|AlreadyExists')],
+                          timeout=40)
         i = info(mac)
     if not (i and i['paired']) and 'AlreadyExists' not in out:
         return False, friendly_error(out, rc)
@@ -289,7 +373,10 @@ def connect(mac, timeout=15):
     mac = norm_mac(mac)
     if not mac:
         return False, BAD_MAC
-    rc, out = _ctl('connect', mac, timeout=timeout + 5, opts=('--timeout', str(int(timeout))))
+    # through a session: it returns the moment BlueZ answers (the one-shot form
+    # sits out its whole --timeout) and can answer a speaker's authorisation prompt
+    rc, out = session([('connect ' + mac, r'Connection successful|Failed to connect|not available')],
+                      timeout=timeout)
     i = info(mac)
     if i and i['connected']:
         return True, ''

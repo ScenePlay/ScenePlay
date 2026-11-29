@@ -101,7 +101,7 @@ export async function mountBluetooth(el, ctx, isDm) {
     if (!b || b.disabled) return;
     const { bt: act, mac, name } = b.dataset;
     if (act === 'power') return run(b, 'Turning on…', async () => { await api.post(B + 'power'); toast.success('Bluetooth is on'); });
-    if (act === 'scan') return run(b, 'Scanning… (about 10 seconds)', async () => { found = (await api.post(B + 'scan')).devices || []; });
+    if (act === 'scan') return run(b, 'Scanning… (about 15 seconds)', async () => { found = (await api.post(B + 'scan')).devices || []; });
     if (act === 'pair') return run(b, 'Pairing…', async () => {
       await api.post(B + 'pair', { mac });
       found = null;

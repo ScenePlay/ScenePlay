@@ -267,7 +267,7 @@ def scan():
         if a is None or not a['powered']:
             return None, 'Bluetooth is switched off.'
         return [{'mac': i['mac'], 'name': i['name'], 'paired': i['paired'], 'rssi': i['rssi']}
-                for i in btctl.scan(10)], ''
+                for i in btctl.scan()], ''
     finally:
         _lock.release()
 
