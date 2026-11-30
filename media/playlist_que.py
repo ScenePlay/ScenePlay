@@ -50,10 +50,11 @@ def expand_playlist(url):
     """Return ('ok', [entries]) | ('transient', err). Each entry is the raw
     flat-playlist dict; callers use entry['id']."""
     try:
-        proc = subprocess.run(
-            _YTDLP_CMD + ['--flat-playlist', '-J', '--no-warnings', url],
-            capture_output=True, text=True, timeout=EXPAND_TIMEOUT,
-            creationflags=_NO_WINDOW, env=ytdlp_source.popen_env())
+        with ytdlp_source.slot():     # a small box runs one yt-dlp at a time
+            proc = subprocess.run(
+                _YTDLP_CMD + ['--flat-playlist', '-J', '--no-warnings', url],
+                capture_output=True, text=True, timeout=EXPAND_TIMEOUT,
+                creationflags=_NO_WINDOW, env=ytdlp_source.popen_env())
     except subprocess.TimeoutExpired:
         return 'transient', 'playlist expansion timed out'
     except Exception as e:  # pragma: no cover

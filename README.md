@@ -242,6 +242,9 @@ list only shows what belongs to tonight's game.
   the new scene.
 - **Download queue** — yt-dlp fetches audio as MP3 or video as 720p MP4 into
   `~/Music/SP/` / `~/Videos/SP/`, one at a time, with status per row.
+  On a box with under 1 GB of RAM (Pi Zero 2 W) video is fetched at 360p, and
+  downloads, metadata lookups and playlist listings take turns so the box does
+  not run out of memory. yt-dlp itself is updated at most once a day.
 - **Metadata queue** — a second worker extracts title, duration, uploader,
   thumbnail, view count and description for every imported item (no extra
   download). Display names fill in automatically; a typed name always wins.

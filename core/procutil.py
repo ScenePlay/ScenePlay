@@ -69,3 +69,25 @@ def uptime_info():
         'app_started': fmt(started), 'app_uptime_s': int(now - started),
         'app_uptime': fmt_duration(now - started),
     }
+
+
+LOW_MEMORY_KB = 1_000_000
+
+
+def total_memory_kb(path='/proc/meminfo'):
+    """MemTotal in kB, or None where it cannot be read (Windows)."""
+    try:
+        with open(path, encoding='ascii', errors='replace') as f:
+            for line in f:
+                if line.startswith('MemTotal:'):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def low_memory():
+    """A box with under 1 GB of RAM (Pi Zero 2 W, Pi 3A+). Heavy jobs take
+    turns there and video downloads stay small. False when unknown."""
+    kb = total_memory_kb()
+    return kb is not None and kb < LOW_MEMORY_KB

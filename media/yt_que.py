@@ -1,5 +1,5 @@
 from sql import *
-from core.procutil import pid_alive
+from core.procutil import low_memory, pid_alive
 import os
 import shutil
 import subprocess
@@ -8,6 +8,13 @@ import time
 import media.ytdlp_source as ytdlp_source
 
 from multiprocessing import Process, Value, Array
+
+
+# A box under 1 GB (Pi Zero 2 W) cannot merge or play 720p: take 360p, and a
+# ready-made single file first so ffmpeg has nothing to merge.
+LOW_MEMORY_VIDEO = ('best[height<=360][ext=mp4]/bestvideo[height<=360][vcodec^=avc1]+bestaudio[ext=m4a]/'
+                    'bestvideo[height<=360]+bestaudio/best[height<=360]/worst')
+IDLE_REFRESH_AFTER = 60     # seconds after the worker starts before it fetches yt-dlp on its own
 
 
 def extract_ytdlp_error(log_text):
@@ -44,6 +51,8 @@ def YT_Exec(fi):
 
    if mediaType == 'mp3':
       fmt = ['-i', '-x', '--audio-format', mediaType]
+   elif low_memory():
+      fmt = ['-f', LOW_MEMORY_VIDEO, '--merge-output-format', mediaType]
    else:
       fmt = ['-f', 'bestvideo[height<=720]+bestaudio/best[height<=720]',
              '--merge-output-format', mediaType]
@@ -52,41 +61,42 @@ def YT_Exec(fi):
    cmd = [sys.executable, '-m', 'yt_dlp', *fmt, '--no-playlist',
           f'--output={name}', url, '--proxy', '']
 
-   # youtube.sh's git-pull-before-every-download, restored: refresh the yt-dlp
-   # checkout and run from it via PYTHONPATH (pip copy is the fallback).
-   ytdlp_source.refresh()
-   kwargs = {'cwd': start_dir, 'shell': False, 'env': ytdlp_source.popen_env()}
-   if os.name != 'nt':
-      kwargs['preexec_fn'] = lambda: os.nice(19)   # youtube.sh's `renice -n 19`
-   else:
-      # Suppress the console window each yt-dlp spawn would otherwise pop;
-      # ffmpeg grandchildren inherit the hidden console too.
-      kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
-   # Keep the last download's yt-dlp output on disk — a status-4 row with no
-   # diagnostics is undebuggable (the workers have no visible console).
-   log_path = os.path.join(start_dir, 'instance', 'ytdlp_last.log')
-   try:
-      os.makedirs(os.path.join(start_dir, 'instance'), exist_ok=True)
-      log = open(log_path, 'w', encoding='utf-8', errors='replace')
-      log.write(' '.join(cmd) + '\n\n')
-      log.flush()
-      kwargs['stdout'] = log
-      kwargs['stderr'] = log
-   except OSError:
-      log = None                  # logging must never block the download
-   p = subprocess.Popen(cmd, **kwargs)
-   if log:
-      log.close()                 # the child holds its own copy of the handle
-   if os.name == 'nt':
+   with ytdlp_source.slot():     # a small box runs one yt-dlp at a time
+      # Run from the yt-dlp git checkout via PYTHONPATH (pip copy is the
+      # fallback). It is refreshed at most once a day, or after a failed download.
+      ytdlp_source.refresh_if_due()
+      kwargs = {'cwd': start_dir, 'shell': False, 'env': ytdlp_source.popen_env()}
+      if os.name != 'nt':
+         kwargs['preexec_fn'] = lambda: os.nice(19)   # youtube.sh's `renice -n 19`
+      else:
+         # Suppress the console window each yt-dlp spawn would otherwise pop;
+         # ffmpeg grandchildren inherit the hidden console too.
+         kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+      # Keep the last download's yt-dlp output on disk — a status-4 row with no
+      # diagnostics is undebuggable (the workers have no visible console).
+      log_path = os.path.join(start_dir, 'instance', 'ytdlp_last.log')
       try:
-         import psutil
-         psutil.Process(p.pid).nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
-      except Exception:
-         pass
-   appsettingYT_QuePlayFlagUpdatePID(p.pid)
-   time.sleep(1)
-   while p.poll() is None:
+         os.makedirs(os.path.join(start_dir, 'instance'), exist_ok=True)
+         log = open(log_path, 'w', encoding='utf-8', errors='replace')
+         log.write(' '.join(cmd) + '\n\n')
+         log.flush()
+         kwargs['stdout'] = log
+         kwargs['stderr'] = log
+      except OSError:
+         log = None                  # logging must never block the download
+      p = subprocess.Popen(cmd, **kwargs)
+      if log:
+         log.close()                 # the child holds its own copy of the handle
+      if os.name == 'nt':
+         try:
+            import psutil
+            psutil.Process(p.pid).nice(psutil.BELOW_NORMAL_PRIORITY_CLASS)
+         except Exception:
+            pass
+      appsettingYT_QuePlayFlagUpdatePID(p.pid)
       time.sleep(1)
+      while p.poll() is None:
+         time.sleep(1)
 
    src = os.path.join(start_dir, name)
    dst = filePath + name           # dir string ends with '/'; stored path format unchanged
@@ -114,6 +124,7 @@ def YT_Exec(fi):
          except OSError:
             pass
          err = err or 'download failed (no yt-dlp error output captured)'
+         ytdlp_source.mark_stale()     # a newer yt-dlp is the usual cure: pull before the next one
       update_dn_last_error(tbl, pkey, err)
    except Exception:
       pass                        # diagnostics must never fail the download
@@ -131,6 +142,20 @@ def YT_Exec(fi):
       pass                        # a missing chime must never fail the download
 
 
+def _refresh_when_idle(started, now=None):
+    """Fetch / update yt-dlp between downloads, by itself, so the first import
+    on a small box does not clone, compile and download all at once."""
+    now = time.monotonic() if now is None else now
+    if now - started < IDLE_REFRESH_AFTER or not ytdlp_source.refresh_due():
+        return False
+    try:
+        with ytdlp_source.slot():
+            ytdlp_source.refresh_if_due()
+    except Exception as e:
+        print('yt_que: yt-dlp refresh failed:', e)
+    return True
+
+
 def YTQue_threader():
     n = Value('i', 1)
     a = Array('i', range(10))
@@ -141,9 +166,11 @@ def YTQue_threader():
     YT_QueRun = False
     breaker = 1
     appsettingYT_QuePlayFlagUpdate(0)
+    started = time.monotonic()
     while(breaker == 1):
       YT_QueFlag = appsettingYT_QueFlag()
       time.sleep(2)
+      _refresh_when_idle(started)
       queSwitch = YT_QueFlag[0][2] if YT_QueFlag and YT_QueFlag[0][2] is not None else 0
       if int(queSwitch) == 1:
             fi = select_YT_Que_Next()

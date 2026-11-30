@@ -63,11 +63,12 @@ def extract_metadata(url):
     Classification never trusts returncode (SIGCHLD reaper) — success == stdout
     parses to a JSON object carrying an `id`."""
     try:
-        proc = subprocess.run(
-            _YTDLP_CMD + ['--dump-single-json', '--skip-download',
-                          '--no-playlist', '--no-warnings', url],
-            capture_output=True, text=True, timeout=EXTRACT_TIMEOUT,
-            creationflags=_NO_WINDOW, env=ytdlp_source.popen_env())
+        with ytdlp_source.slot():     # a small box runs one yt-dlp at a time
+            proc = subprocess.run(
+                _YTDLP_CMD + ['--dump-single-json', '--skip-download',
+                              '--no-playlist', '--no-warnings', url],
+                capture_output=True, text=True, timeout=EXTRACT_TIMEOUT,
+                creationflags=_NO_WINDOW, env=ytdlp_source.popen_env())
     except subprocess.TimeoutExpired:
         return 'transient', 'extraction timed out'
     except Exception as e:  # pragma: no cover - spawn failure
