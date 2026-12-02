@@ -534,14 +534,16 @@ def scan_missing_media():
 
 
 def recover_stuck_processing():
-    """Boot sweep: re-queue any metadata/playlist job left at 'Processing' (2) by
-    a crash or power loss mid-job. The queue selectors only pick status 1, so
-    without this a stranded row would never be retried. Safe at boot — the
-    workers that could legitimately hold status 2 haven't started yet."""
+    """Boot sweep: re-queue any download/metadata/playlist job left at
+    'Processing' (2) by a crash or power loss mid-job. The queue selectors only
+    pick status 1, so without this a stranded row would never be retried (a
+    download would say "processing" for ever). Safe at boot — no worker has
+    picked a job yet."""
     conn = sqlite3.connect(database)
     c = conn.cursor()
     n = 0
     for tbl, col in (('tblMusic', 'metaStatus'), ('tblVideoMedia', 'metaStatus'),
+                     ('tblMusic', 'dnLoadStatus'), ('tblVideoMedia', 'dnLoadStatus'),
                      ('tblPlaylistQueue', 'status')):
         try:
             c.execute(f"UPDATE {tbl} SET {col} = 1 WHERE {col} = 2")

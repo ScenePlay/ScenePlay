@@ -78,3 +78,20 @@ def test_legacy_without_name_still_rejected(qdb):
     pk, created, reason = enqueue_single(NON_YT_URL, 'mp3', 0, '')
     assert pk is None and not created and reason
     assert _flag(qdb, 'meta_que_switch') == '0'
+
+
+def test_boot_sweep_requeues_a_download_cut_off_mid_job(qdb):
+    """A power cut during a download left the row at 2 ("processing") for ever:
+    the queue only picks status 1."""
+    conn = sqlite3.connect(qdb)
+    conn.execute("INSERT INTO tblMusic(song, urlSource, dnLoadStatus, metaStatus) VALUES ('a.mp3', 'https://u', 2, 2)")
+    conn.execute("INSERT INTO tblMusic(song, urlSource, dnLoadStatus, metaStatus) VALUES ('b.mp3', 'https://u', 3, 3)")
+    conn.execute("INSERT INTO tblVideoMedia(title, urlSource, dnLoadStatus, metaStatus) VALUES ('c.mp4', 'https://u', 2, 0)")
+    conn.commit()
+    conn.close()
+    assert sql.recover_stuck_processing() >= 3
+    conn = sqlite3.connect(qdb)
+    assert conn.execute("SELECT dnLoadStatus, metaStatus FROM tblMusic ORDER BY song_id").fetchall() == [(1, 1), (3, 3)]
+    assert conn.execute("SELECT dnLoadStatus FROM tblVideoMedia").fetchall() == [(1,)]
+    conn.close()
+    assert len(sql.select_YT_Que_Next()) == 1
