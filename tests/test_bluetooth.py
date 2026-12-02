@@ -680,6 +680,7 @@ def rig(monkeypatch, tmp_path):
     monkeypatch.setattr(bt, 'settings_path', lambda: str(tmp_path / 'bluetooth.json'))
     monkeypatch.setattr(bt, 'writes_allowed', lambda: True)
     monkeypatch.setattr(bt, '_retry', {'at': 0.0, 'delay': bt.TICK})
+    monkeypatch.setattr(bt, '_flap', {'times': [], 'held': False})
     monkeypatch.setattr(bt.time, 'sleep', lambda s: None)
     for name in ('info', 'connect', 'disconnect', 'pair', 'remove'):
         monkeypatch.setattr(btctl, name, getattr(r, name))
@@ -864,6 +865,51 @@ def test_tick_backs_off_while_the_speaker_is_away(rig, monkeypatch):
     clock['t'] += bt.TICK + 1          # second wait is doubled
     bt.tick()
     assert rig.log.count(('connect', SPK)) == 2
+
+
+def _drop_and_tick(rig, clock, step):
+    rig.disconnect(SPK)                 # the speaker lets go of the link
+    clock['t'] += step
+    bt.tick()
+
+
+def test_tick_stops_reconnecting_a_speaker_that_keeps_dropping(rig, monkeypatch):
+    clock = {'t': 1000.0}
+    monkeypatch.setattr(bt.time, 'monotonic', lambda: clock['t'])
+    bt.save_settings({'speaker_mac': SPK, 'output': rig.sink_of(SPK)})
+    for _ in range(6):
+        _drop_and_tick(rig, clock, bt.TICK)
+    assert rig.log.count(('connect', SPK)) == bt.FLAP_MAX
+    assert bt.status()['unstable'] is True
+    assert bt.load_settings()['paused'] is False        # the DM's own choice is not rewritten
+
+
+def test_slow_drops_are_not_a_flap(rig, monkeypatch):
+    clock = {'t': 1000.0}
+    monkeypatch.setattr(bt.time, 'monotonic', lambda: clock['t'])
+    bt.save_settings({'speaker_mac': SPK, 'output': rig.sink_of(SPK)})
+    for _ in range(6):
+        _drop_and_tick(rig, clock, bt.FLAP_WINDOW / 2 + 1)
+    assert rig.log.count(('connect', SPK)) == 6 and bt.status()['unstable'] is False
+
+
+@pytest.mark.parametrize('action', ['connect', 'disconnect', 'auto', 'forget'])
+def test_the_dm_acting_lets_the_watcher_try_again(rig, monkeypatch, action):
+    clock = {'t': 1000.0}
+    monkeypatch.setattr(bt.time, 'monotonic', lambda: clock['t'])
+    bt.save_settings({'speaker_mac': SPK, 'output': rig.sink_of(SPK)})
+    for _ in range(4):
+        _drop_and_tick(rig, clock, bt.TICK)
+    assert bt._flap['held']
+    if action == 'connect':
+        assert bt.use_speaker(SPK)[0]
+    elif action == 'disconnect':
+        bt.disconnect(SPK)
+    elif action == 'auto':
+        bt.set_auto_reconnect(True)
+    else:
+        bt.forget(SPK)
+    assert bt._flap == {'times': [], 'held': False}
 
 
 def test_tick_does_not_reconnect_when_paused_or_switched_off(rig):

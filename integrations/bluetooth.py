@@ -29,6 +29,8 @@ SETTINGS_FILE = 'bluetooth.json'
 DEFAULTS = {'speaker_mac': '', 'speaker_name': '', 'output': '', 'auto_reconnect': True, 'paused': False}
 TICK = 30
 RETRY_MAX = 300      # an absent speaker is retried at 30 s, 60 s, 120 s ... up to this
+FLAP_MAX = 3         # this many watcher reconnects ...
+FLAP_WINDOW = 600    # ... inside this many seconds: the link is unstable, stop bringing it back
 BUSY = 'Bluetooth is busy, try again in a moment.'
 NO_SINK = ('The speaker connected, but this box has no Bluetooth audio support installed, '
            'so it cannot play through it.')
@@ -41,6 +43,25 @@ _threads = []
 _dirty = threading.Event()      # "the sound server changed something": run the guard
 _guard_mutex = threading.Lock() # one guard at a time (two could both re-load the mirror)
 _retry = {'at': 0.0, 'delay': TICK}
+# A speaker that drops the link again right after every reconnect (many do
+# when nothing is playing) would be reconnected for ever, and each round costs
+# a small box a burst of work. After FLAP_MAX rounds the watcher stops until
+# the DM presses Connect (or changes a setting, or the app restarts).
+_flap = {'times': [], 'held': False}
+
+
+def _flap_clear():
+    _flap.update(times=[], held=False)
+
+
+def _flap_note(now):
+    """Record one watcher reconnect; True when the watcher should now stop."""
+    _flap['times'] = [t for t in _flap['times'] if now - t < FLAP_WINDOW] + [now]
+    if len(_flap['times']) >= FLAP_MAX:
+        _flap['held'] = True
+        log.warning('bluetooth: the speaker dropped %d times in %d minutes; automatic reconnect '
+                    'is off until Connect is pressed', FLAP_MAX, FLAP_WINDOW // 60)
+    return _flap['held']
 
 
 # ── settings ──────────────────────────────────────────────────────────────────
@@ -93,7 +114,7 @@ def status():
     s = load_settings()
     st = {'available': False, 'reason': '', 'writes_allowed': writes_allowed(), 'adapter': None,
           'speakers': [], 'speaker_mac': s['speaker_mac'], 'output': '', 'output_label': '',
-          'auto_reconnect': s['auto_reconnect'], 'paused': s['paused']}
+          'auto_reconnect': s['auto_reconnect'], 'paused': s['paused'], 'unstable': _flap['held']}
     try:
         ok, reason = btctl.available()
         if not ok:
@@ -179,6 +200,7 @@ def _use_speaker(mac, wait, sleep, make_output):
     audio_out.move_mirror(sink)
     i = btctl.info(mac) or {}
     _update(speaker_mac=mac, speaker_name=i.get('name') or s['speaker_name'] or mac, output=sink, paused=False)
+    _flap_clear()                       # the DM asked for it: the watcher may try again
     return True, ''
 
 
@@ -209,6 +231,7 @@ def disconnect(mac):
         return False, btctl.BAD_MAC
     if load_settings()['speaker_mac'] == mac:
         _update(paused=True)            # before the call: the watcher must not race it back on
+        _flap_clear()
     ok, err = btctl.disconnect(mac)
     _guard()
     return ok, err
@@ -227,6 +250,7 @@ def forget(mac):
     changes = {}
     if s['speaker_mac'] == mac:
         changes.update(speaker_mac='', speaker_name='', paused=False)
+        _flap_clear()
     if sink and s['output'] == sink or s['speaker_mac'] == mac and s['output'].startswith('bluez_'):
         changes['output'] = ''
     if changes:
@@ -253,6 +277,7 @@ def power_on():
 @_locked
 def set_auto_reconnect(on):
     _update(auto_reconnect=bool(on))
+    _flap_clear()
     return True, ''
 
 
@@ -329,12 +354,15 @@ def tick():
                 return
             # Paging a speaker that is switched off keeps the radio busy (a Pi
             # shares it with Wi-Fi), so back off instead of trying every pass.
+            if _flap['held']:
+                return
             now = time.monotonic()
             if now < _retry['at']:
                 return
             ok, _ = _use_speaker(s['speaker_mac'], 6.0, time.sleep, None)
             if ok:
                 _retry.update(at=0.0, delay=TICK)
+                _flap_note(now)
             else:
                 _retry['at'] = now + _retry['delay']
                 _retry['delay'] = min(_retry['delay'] * 2, RETRY_MAX)

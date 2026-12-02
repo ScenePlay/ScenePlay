@@ -45,6 +45,8 @@ export async function mountBluetooth(el, ctx, isDm) {
     const chosen = st.speakers.find(s => s.chosen);
     const away = chosen && !chosen.connected && cur
       ? html`<p style="${muted}margin:2px 0;">${chosen.name} is not connected — playing through <b>${cur.label}</b>.${st.paused ? ' Press Connect to use it again.' : ''}</p>` : '';
+    const unstable = st.unstable && chosen
+      ? html`<p class="alert alert-warning py-1 px-2" style="font-size:.85em;margin:4px 0;">${chosen.name} kept disconnecting, so automatic reconnect has stopped. Many speakers drop the link when nothing is playing. Press Connect when you want to use it.</p>` : '';
     if (off) {
       render(el, html`<p style="margin:6px 0;"><b>Bluetooth is switched off.</b></p>
         ${isDm ? html`<button type="button" class="btn btn-sm btn-primary" data-bt="power" ${ro}>Turn Bluetooth on</button>` : ''}`);
@@ -59,6 +61,7 @@ export async function mountBluetooth(el, ctx, isDm) {
             : html`<option value="">No audio outputs found</option>`}
         </select></div>
       ${away}
+      ${unstable}
       <p style="${muted}margin:2px 0 8px;">Music and scene video on this box follow this choice. Remote players and OBS are not affected.</p>
       <b style="font-size:.9em;">Paired speakers</b>
       ${st.speakers.length ? html`<table style="margin:4px 0 8px;font-size:.9em;">${st.speakers.map(s => html`<tr>
