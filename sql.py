@@ -2207,6 +2207,42 @@ def download_stats():
     return out
 
 
+def scene_import_progress():
+    """Scenes that still have downloads on the way, for the Home cards:
+    {scene_ID: {'pending', 'done', 'failed', 'total'}} counting only media
+    that came from a URL. A scene with nothing pending is left out."""
+    out = {}
+    conn = sqlite3.connect(database)
+    c = conn.cursor()
+    try:
+        for link, fk, tbl, pk in (('tblMusicScene', 'song_ID', 'tblMusic', 'song_id'),
+                                  ('tblVideoScene', 'video_ID', 'tblVideoMedia', 'video_ID')):
+            for sid, pending, done, failed, total in c.execute(
+                    f"SELECT l.scene_ID, SUM(m.dnLoadStatus IN (1, 2)), SUM(m.dnLoadStatus = 3), "
+                    f"SUM(m.dnLoadStatus IN (4, 5)), COUNT(*) FROM {link} l "
+                    f"JOIN {tbl} m ON m.{pk} = l.{fk} "
+                    f"WHERE m.urlSource IS NOT NULL AND m.urlSource <> '' GROUP BY l.scene_ID"):
+                row = out.setdefault(str(sid), {'pending': 0, 'done': 0, 'failed': 0, 'total': 0})
+                row['pending'] += pending or 0
+                row['done'] += done or 0
+                row['failed'] += failed or 0
+                row['total'] += total or 0
+    finally:
+        c.close()
+        conn.close()
+    return {k: v for k, v in out.items() if v['pending']}
+
+
+def playlists_pending():
+    """Playlists (or Mixes) still waiting to be listed into single downloads."""
+    conn = sqlite3.connect(database)
+    try:
+        row = conn.execute("SELECT COUNT(*) FROM tblPlaylistQueue WHERE status IN (1, 2)").fetchone()
+    finally:
+        conn.close()
+    return int(row[0]) if row else 0
+
+
 def failed_downloads():
     """Every failed / unavailable row with its captured yt-dlp error, newest
     first, so the DM can see WHY and retry from the Utilities page."""

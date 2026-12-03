@@ -37,6 +37,7 @@ export async function mount(outlet, ctx) {
       <input type="text" id="sp-mix-name" class="form-control form-control-sm" placeholder="scene name (blank = the scene names joined)" style="max-width:300px;">
       <button type="button" class="btn btn-sm btn-primary" id="sp-mix-save">&#128190; Save this mix as a scene</button>
       <span id="sp-mix-msg" class="small text-muted"></span></div>
+    <a href="/utilities" id="sp-import-bar" class="sp-import-bar" style="display:none;" title="Open the Download Queue on Utilities"></a>
     <div class="sp-card-grid sp-scene-grid">${d.scenes.map(cardHtml)}</div>
   </div>`);
 
@@ -136,6 +137,42 @@ export async function mount(outlet, ctx) {
     catch (x) { hint.textContent = 'could not save order'; }
     ctx.after(2000, () => { hint.textContent = 'drag cards to reorder'; });
   });
+
+  // imports: a bar while anything is downloading, and a badge on each scene
+  // that is still filling up. When the last one lands the cards are re-read
+  // so their song counts and play times are right.
+  let importing = false;
+  const plural = (n, w) => n + ' ' + w + (n === 1 ? '' : 's');
+  const importPaint = q => {
+    if (!q || !q.stats) return;
+    const m = q.stats.music, v = q.stats.video;
+    const left = m.remaining + v.remaining, busy = m.processing + v.processing;
+    const failed = m.failed + v.failed, lists = q.playlists || 0;
+    const bar = $('#sp-import-bar'); if (!bar) return;
+    const active = left > 0 || lists > 0;
+    bar.style.display = active ? 'flex' : 'none';
+    if (active) {
+      const bits = [];
+      if (left) bits.push(left + ' left');
+      if (busy) bits.push(busy + ' downloading');
+      if (lists) bits.push('finding the songs in ' + plural(lists, 'playlist'));
+      if (failed) bits.push(failed + ' failed');
+      bar.textContent = '\u2B07 Importing: ' + bits.join(', ') + ' \u203A';
+    }
+    const scenes = q.scenes || {};
+    outlet.querySelectorAll('.sp-scene-card').forEach(card => {
+      const p = scenes[card.dataset.sceneId];
+      let tag = card.querySelector('.sp-scene-import');
+      if (!p) { if (tag) tag.remove(); return; }
+      if (!tag) { tag = document.createElement('span'); tag.className = 'sp-scene-import'; card.appendChild(tag); }
+      tag.textContent = '\u2B07 importing ' + p.done + '/' + p.total;
+      tag.title = p.done + ' of ' + p.total + ' here, ' + p.pending + ' still to come' + (p.failed ? ', ' + p.failed + ' failed' : '');
+    });
+    if (importing && !active) ctx.reload();
+    importing = active;
+  };
+  ctx.subscribe('downloads', importPaint, { fallback: { every: 5000, fetch: () => api.get('/api/downloads/status', { quiet: true }) } });
+  api.get('/api/downloads/status', { quiet: true }).then(importPaint).catch(() => {});
 
   // queue states: SSE `queue` carries scene_states; fallback poll like before
   ctx.subscribe('queue', q => { if (q && q.scene_states) applyStates(q.scene_states); },

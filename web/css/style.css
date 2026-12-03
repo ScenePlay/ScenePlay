@@ -275,6 +275,24 @@
     text-overflow: ellipsis;
 }
 .sp-scene-time { opacity: .85; }
+.sp-scene-import {
+    font-size: .72rem;
+    color: var(--sp-accent);
+    white-space: nowrap;
+}
+.sp-import-bar {
+    align-items: center;
+    margin: 0 0 10px;
+    padding: 6px 12px;
+    border: 1px solid var(--sp-border);
+    border-left: 4px solid var(--sp-accent);
+    border-radius: 6px;
+    background: var(--sp-surface-2);
+    color: inherit;
+    font-size: .9rem;
+    text-decoration: none;
+}
+.sp-import-bar:hover { border-color: var(--sp-accent); }
 .sp-scene-leds {
     display: flex;
     flex-wrap: wrap;

@@ -117,3 +117,30 @@ class TestDelete:
         c.close()
         assert sql.delete_all_failed(include_unavailable=True) == 1
         assert sql.delete_all_failed(include_unavailable=True) == 0
+
+
+def test_scene_import_progress_lists_only_scenes_still_filling(env):
+    conn = sqlite3.connect(env)
+    conn.execute("CREATE TABLE tblPlaylistQueue (playlist_id INTEGER PRIMARY KEY, url TEXT, status INT)")
+    conn.executemany("INSERT INTO tblMusicScene (scene_ID, song_ID) VALUES (?,?)",
+                     [(7, 1), (7, 2), (7, 3), (7, 5), (7, 6), (7, 7),      # 2 done, 1 failed, 2 pending, 1 local
+                      (8, 1), (8, 2)])                                    # all done
+    conn.execute("INSERT INTO tblVideoScene (scene_ID, video_ID) VALUES (7, 1)")   # a failed video
+    conn.executemany("INSERT INTO tblPlaylistQueue (url, status) VALUES (?,?)", [('a', 1), ('b', 2), ('c', 3)])
+    conn.commit(); conn.close()
+    assert sql.scene_import_progress() == {'7': {'pending': 2, 'done': 2, 'failed': 2, 'total': 6}}
+    assert sql.playlists_pending() == 2
+
+
+def test_downloads_feed_is_pushed_when_it_changes_and_carries_scene_progress(env):
+    import core.events as events
+    import routers.utilities as utilities
+    conn = sqlite3.connect(env)
+    conn.execute("CREATE TABLE tblPlaylistQueue (playlist_id INTEGER PRIMARY KEY, url TEXT, status INT)")
+    conn.execute("INSERT INTO tblMusicScene (scene_ID, song_ID) VALUES (9, 5)")
+    conn.commit(); conn.close()
+    fn, every = events._derived['downloads']
+    assert fn is utilities.downloads_payload and every <= 5
+    snap = fn()
+    assert snap['scenes'] == {'9': {'pending': 1, 'done': 0, 'failed': 0, 'total': 1}}
+    assert snap['playlists'] == 0 and snap['stats']['music']['remaining'] == 2

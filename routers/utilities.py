@@ -20,7 +20,7 @@ from security.deps import (ApiError, dm_only_sceneplay_enabled, get_current_user
                            require_dm_or_signed, sceneplay_dm_gate, signed_url)
 from sql import (LIGHTS_OFF_ON_SCENE_END, appsettingGet, appsettingGetKeepMusicPlaying, appsettingSet,
                  backfill_video_ids, download_stats, failed_downloads, lights_off_on_scene_end_enabled,
-                 scan_missing_media)
+                 playlists_pending, scan_missing_media, scene_import_progress)
 
 router = APIRouter(dependencies=[Depends(sceneplay_dm_gate)])
 log = logging.getLogger(__name__)
@@ -427,7 +427,14 @@ def processyt(data: dict = Depends(form_or_json)):
 # ── download queue card ───────────────────────────────────────────────────────
 
 def downloads_payload():
-    return {'ok': True, 'stats': download_stats(), 'failed': failed_downloads()}
+    return {'ok': True, 'stats': download_stats(), 'failed': failed_downloads(),
+            'playlists': playlists_pending(), 'scenes': scene_import_progress()}
+
+
+# The download workers are separate processes and announce nothing, so the
+# picture is re-read here and pushed whenever it changes: that is what keeps
+# the Home import bar and the Utilities queue card live.
+events.register_derived('downloads', downloads_payload, 3.0)
 
 
 @router.get('/api/downloads/status')
