@@ -39,6 +39,8 @@ function page(d) {
         <select name="Media" id="mediaType" class="form-select"><optgroup label="Music"><option value="mp3">MP3</option></optgroup><optgroup label="Video"><option value="mp4">MP4</option></optgroup></select>
         <label for="sceneType">Choose Scene</label>
         <select name="Scene" id="sceneType" class="form-select">${d.scenes.map(s => html`<option value="${s[0]}">${s[1]}</option>`)}</select>
+        <label for="listMode">If the link is a video inside a playlist or Mix</label>
+        <select name="ListMode" id="listMode" class="form-select"><option value="video">Just that video</option><option value="playlist">Every song in the list</option></select>
       </div>
       <button type="submit" class="btn btn-primary">Process Youtube</button></form>
     <br><label>Look up missing video details (video id, title) for rows already in the media tables:</label>
@@ -178,8 +180,8 @@ export async function mount(outlet, ctx) {
   });
   ctx.on($('#yt-form'), 'submit', async e => {
     e.preventDefault();
-    const f = e.target; const body = { URLLink: f.URLLink.value, FileName: f.FileName.value, Media: f.Media.value, Scene: f.Scene.value };
-    try { await act('/api/v1/youtube/import', body); f.URLLink.value = ''; f.FileName.value = ''; } catch (x) {}
+    const f = e.target; const body = { URLLink: f.URLLink.value, FileName: f.FileName.value, Media: f.Media.value, Scene: f.Scene.value, playlist: f.ListMode.value === 'playlist' };
+    try { await act('/api/v1/youtube/import', body); f.URLLink.value = ''; f.FileName.value = ''; f.ListMode.value = 'video'; } catch (x) {}
   });
   ctx.on($('#backup-auto-btn'), 'click', async () => { await act('/api/v1/utilities/settings', { backup_auto: !d.backup_auto }); ctx.reload(); });
   ctx.on($('#media-roots-save'), 'click', () => act('/api/v1/utilities/settings', { media_search_roots: $('#media-roots').value }));

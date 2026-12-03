@@ -24,6 +24,7 @@ _START_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 # pip-installed yt-dlp run as a module — no bash / no repo checkout, works on
 # both OSes. Same JSON-on-stdout contract as the old yt-dlp.sh wrapper.
 import media.ytdlp_source as ytdlp_source
+from media.ytid import MIX_LIMIT, is_mix, mix_seed, mix_watch_url, playlist_id, youtube_video_id
 
 _YTDLP_CMD = [sys.executable, '-m', 'yt_dlp']
 # Suppress the console window each spawn would pop on Windows (0 is a no-op
@@ -46,13 +47,38 @@ def _entry_is_dead(entry):
     return title in _DEAD_TITLES
 
 
-def expand_playlist(url):
-    """Return ('ok', [entries]) | ('transient', err). Each entry is the raw
-    flat-playlist dict; callers use entry['id']."""
+# A video nobody will mistake for part of a Mix: it only has to exist, so that
+# YouTube agrees to list a Mix that arrived without its own video. It comes
+# back as the first entry and is dropped again.
+_STAND_IN = 'dQw4w9WgXcQ'
+
+
+def _stand_ins():
+    """Videos to try as a Mix's stand-in: the fixed one, then the newest song
+    in the library in case the fixed one ever disappears."""
+    ids = [_STAND_IN]
+    try:
+        import sqlite3
+        import sql
+        conn = sqlite3.connect(sql.database)
+        try:
+            row = conn.execute("SELECT videoId FROM tblMusic WHERE videoId IS NOT NULL AND videoId <> '' "
+                               "ORDER BY song_id DESC LIMIT 1").fetchone()
+        finally:
+            conn.close()
+        if row and row[0] not in ids:
+            ids.append(row[0])
+    except Exception:
+        pass
+    return ids
+
+
+def _list_entries(url, extra=()):
+    """One `yt-dlp --flat-playlist` run. ('ok', [entries]) | ('transient', err)."""
     try:
         with ytdlp_source.slot():     # a small box runs one yt-dlp at a time
             proc = subprocess.run(
-                _YTDLP_CMD + ['--flat-playlist', '-J', '--no-warnings', url],
+                _YTDLP_CMD + ['--flat-playlist', '-J', '--no-warnings', *extra, url],
                 capture_output=True, text=True, timeout=EXPAND_TIMEOUT,
                 creationflags=_NO_WINDOW, env=ytdlp_source.popen_env())
     except subprocess.TimeoutExpired:
@@ -76,6 +102,35 @@ def expand_playlist(url):
         except ValueError:
             pass
     return 'transient', (proc.stderr or 'no output').strip()[:500]
+
+
+def expand_playlist(url):
+    """Return ('ok', [entries]) | ('transient', err). Each entry is the raw
+    flat-playlist dict; callers use entry['id'].
+
+    A YouTube Mix (list=RD...) gets two extras. It is cut at MIX_LIMIT entries,
+    because a Mix can go on for thousands. And when it arrives as a bare
+    playlist link (the browser extension sends "the entire playlist" that way)
+    YouTube refuses to list it, so it is asked for again with a video in the
+    URL: the one its id was built from, else a stand-in that is dropped."""
+    lid = playlist_id(url)
+    if not is_mix(lid):
+        return _list_entries(url)
+    vid = youtube_video_id(url)
+    if vid:
+        return _list_entries(mix_watch_url(vid, lid), ['--playlist-end', str(MIX_LIMIT)])
+    status, payload = _list_entries(url)          # some RD lists are ordinary playlists
+    if status == 'ok' and payload:
+        return status, payload
+    seed = mix_seed(lid)
+    for stand_in in ([seed] if seed else _stand_ins()):
+        limit = MIX_LIMIT if seed else MIX_LIMIT + 1
+        status, payload = _list_entries(mix_watch_url(stand_in, lid), ['--playlist-end', str(limit)])
+        if status == 'ok' and payload:
+            if not seed:
+                payload[:] = [e for e in payload if (e or {}).get('id') != stand_in]
+            return status, payload
+    return status, payload
 
 
 def _handle_job(playlist_id, url, media_type, scene_ID, retry_count):

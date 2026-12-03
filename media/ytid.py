@@ -77,3 +77,47 @@ def is_playlist_url(url):
         return False
     qs = parse_qs(parts.query)
     return 'list' in qs and youtube_video_id(url) is None
+
+
+def has_playlist(url):
+    """True when the URL names a playlist at all (a `list=`), with or without
+    a video beside it."""
+    if not url:
+        return False
+    try:
+        parts = urlparse(url if '//' in url else 'https://' + url)
+    except ValueError:
+        return False
+    return bool(parse_qs(parts.query).get('list'))
+
+
+# A YouTube Mix ("radio") is a list YouTube builds on the fly; its id starts
+# with RD. Two things set it apart from a real playlist: YouTube lists it only
+# when a video rides along in the URL, and it can run to thousands of entries.
+MIX_LIMIT = 50
+
+
+def playlist_id(url):
+    """The `list=` id of a URL, or None."""
+    if not url:
+        return None
+    try:
+        parts = urlparse(url if '//' in url else 'https://' + url)
+    except ValueError:
+        return None
+    ids = parse_qs(parts.query).get('list')
+    return ids[0] if ids and ids[0] else None
+
+
+def is_mix(list_id):
+    return bool(list_id) and list_id.startswith('RD')
+
+
+def mix_seed(list_id):
+    """The video a Mix id was built from (RD + an 11-char video id), or None
+    for the other kinds (artist Mix RDEM..., My Mix RDMM..., and so on)."""
+    return _valid(list_id[2:]) if is_mix(list_id) and len(list_id) == 13 else None
+
+
+def mix_watch_url(vid, list_id):
+    return f'https://www.youtube.com/watch?v={vid}&list={list_id}'

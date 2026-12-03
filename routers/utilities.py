@@ -139,8 +139,14 @@ def youtube_import(data: dict = Depends(form_or_json)):
     flname = (data.get('FileName') or data.get('flname') or '').strip()
     scene_ID = data.get('Scene') or data.get('scene_ID') or 0
     mediaType = data.get('Media') or data.get('mediaType') or 'mp3'
-    addMediaToYT_que(url, flname, mediaType, scene_ID)
+    from media.ytid import has_playlist, is_playlist_url
+    # "Every song in the list": a video inside a playlist or a YouTube Mix
+    # (a Mix can only be listed with its starting video still in the URL).
+    whole = str(data.get('playlist')).lower() in ('true', '1', 'on', 'playlist') and has_playlist(url)
+    addMediaToYT_que(url, flname, mediaType, scene_ID, as_playlist=whole)
     events.emit('downloads', {'reason': 'enqueued'})
+    if whole or is_playlist_url(url):
+        return {'ok': True, 'message': 'List queued: its songs are added to the download queue as they are found.'}
     return {'ok': True, 'message': 'Queued for download.'}
 
 

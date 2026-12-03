@@ -110,14 +110,17 @@ def server_info():
     }
 
 
-def addMediaToYT_que(url, flname, mediaType, scene_ID):
+def addMediaToYT_que(url, flname, mediaType, scene_ID, as_playlist=False):
     """Intake entry point (form + Chrome extension). A playlist URL is queued for
     background expansion; a single video is deduped by its YouTube id and shares
     one media row/file across scenes. `flname` is an OPTIONAL display-name override.
-    NOTE: pass the RAW url here (do NOT pre-strip &list=) so playlists are detected."""
-    from media.ytid import is_playlist_url
+    NOTE: pass the RAW url here (do NOT pre-strip &list=) so playlists are detected.
+
+    `as_playlist` is the sender saying "the whole list" for a URL that also
+    carries a video (the importer's "Every song in the list" choice)."""
+    from media.ytid import has_playlist, is_playlist_url
     media_type = 'music' if mediaType == 'mp3' else 'video'
-    if is_playlist_url(url):
+    if is_playlist_url(url) or (as_playlist and has_playlist(url)):
         return enqueue_playlist(url, media_type, scene_ID)
     return enqueue_single(url, mediaType, scene_ID, flname or '')
 
