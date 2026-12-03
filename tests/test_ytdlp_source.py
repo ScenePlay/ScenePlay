@@ -213,3 +213,83 @@ def test_metadata_and_playlist_lookups_take_the_slot(monkeypatch):
     meta_que.extract_metadata('https://u')
     playlist_que.expand_playlist('https://u')
     assert during == [True, True]
+
+
+def _checkout(tmp_path, monkeypatch, low=True):
+    repo = tmp_path / 'yt-dlp'
+    (repo / 'yt_dlp' / 'extractor').mkdir(parents=True)
+    (repo / '.git').mkdir()
+    monkeypatch.setattr(src, 'REPO_DIR', str(repo))
+    monkeypatch.setattr(src, 'low_memory', lambda: low)
+    return repo
+
+
+def test_small_box_prepares_the_checkout_right_after_the_refresh(inst, monkeypatch, tmp_path):
+    _checkout(tmp_path, monkeypatch)
+    calls = _git(monkeypatch, 0)
+    src.refresh()
+    assert calls[0][0] == 'git'
+    assert calls[1][1:3] == ['-m', 'compileall']
+    assert calls[2][1].endswith('make_lazy_extractors.py')
+    assert len(calls) == 3
+
+
+def test_a_big_box_does_no_prepare_step(inst, monkeypatch, tmp_path):
+    _checkout(tmp_path, monkeypatch, low=False)
+    calls = _git(monkeypatch, 0)
+    src.refresh()
+    assert len(calls) == 1 and calls[0][0] == 'git'
+
+
+def test_stale_lazy_table_is_dropped_before_the_pull_and_when_the_rebuild_fails(inst, monkeypatch, tmp_path):
+    _checkout(tmp_path, monkeypatch)
+    lazy = src._lazy_path()
+    open(lazy, 'w').close()
+    seen = []
+
+    class R:
+        returncode = 1
+        stderr = ''
+
+    def run(argv, **kw):
+        seen.append(os.path.exists(lazy))
+        if argv[1:2] != ['-m'] and argv[0] != 'git':
+            open(lazy, 'w').close()             # a half-written table
+        return R()
+    monkeypatch.setattr(src.subprocess, 'run', run)
+    src.refresh()
+    assert seen[0] is False                     # gone before git ran
+    assert not os.path.exists(lazy)             # and not left behind half-built
+
+
+def test_prepare_problems_never_stop_a_download(inst, monkeypatch, tmp_path):
+    _checkout(tmp_path, monkeypatch)
+
+    def boom(argv, **kw):
+        raise OSError('no python')
+    monkeypatch.setattr(src.subprocess, 'run', boom)
+    assert src.prepare() is False
+    assert src.refresh() is True                # the checkout is still usable
+
+
+def test_install_step_fetches_and_prepares_under_the_slot(inst, monkeypatch, tmp_path, capsys):
+    _checkout(tmp_path, monkeypatch)
+    calls = _git(monkeypatch, 0)
+    assert src.install() is True
+    assert len(calls) == 3 and 'ready' in capsys.readouterr().out
+    assert os.path.exists(os.path.join(str(inst), 'ytdlp.lock'))
+    assert not src.refresh_due()                # the app has nothing to fetch on its first run
+
+
+def test_install_step_survives_no_network(inst, monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(src, 'REPO_DIR', str(tmp_path / 'absent'))
+    _git(monkeypatch, 128)
+    assert src.install() is False
+    assert 'try again' in capsys.readouterr().out
+
+
+def test_installers_run_the_ytdlp_step():
+    root = src.config.ROOT
+    for name in ('requirements.sh', 'install.bat'):
+        with open(os.path.join(root, name), encoding='utf-8', errors='replace') as f:
+            assert '-m media.ytdlp_source' in f.read(), name

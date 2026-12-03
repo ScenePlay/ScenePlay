@@ -18,6 +18,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import threading
 import time
 
@@ -29,6 +30,7 @@ REPO_DIR = os.path.join(_BASE, 'yt-dlp')
 _REPO_URL = 'https://github.com/yt-dlp/yt-dlp.git'
 _NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
 _GIT_TIMEOUT = 180
+_PREPARE_TIMEOUT = 900      # a Pi Zero compiles about 1,000 files slowly
 REFRESH_EVERY = 24 * 3600
 RETRY_AFTER = 600           # a refresh that failed (offline) is tried again after this
 _slot_thread = threading.Lock()
@@ -108,6 +110,51 @@ def _checkout_usable():
     return os.path.isdir(os.path.join(REPO_DIR, 'yt_dlp'))
 
 
+def _lazy_path():
+    return os.path.join(REPO_DIR, 'yt_dlp', 'extractor', 'lazy_extractors.py')
+
+
+def _background():
+    """Popen/run kwargs that keep a helper out of the web server's way."""
+    if os.name == 'nt':
+        return {'creationflags': _NO_WINDOW}
+    return {'preexec_fn': lambda: os.nice(19)}
+
+
+def _drop_lazy():
+    try:
+        os.remove(_lazy_path())
+    except OSError:
+        pass
+
+
+def prepare():
+    """Pay the checkout's first-run costs now, alone, on a low-memory box.
+
+    A fresh checkout has no bytecode and no lazy-extractor table, so the first
+    download would compile about 1,000 modules and import every extractor
+    while the box is also downloading. Both are done here instead (callers
+    hold slot()). The lazy table is rebuilt after every refresh because a
+    stale one would describe extractors that have changed; when it cannot be
+    built it is removed and yt-dlp simply runs the slower way.
+    """
+    if not low_memory() or not _checkout_usable():
+        return False
+    try:
+        subprocess.run([sys.executable, '-m', 'compileall', '-q', os.path.join(REPO_DIR, 'yt_dlp')],
+                       capture_output=True, timeout=_PREPARE_TIMEOUT, **_background())
+        r = subprocess.run([sys.executable, os.path.join('devscripts', 'make_lazy_extractors.py')],
+                           cwd=REPO_DIR, capture_output=True, timeout=_PREPARE_TIMEOUT, **_background())
+        if r.returncode != 0:
+            _drop_lazy()
+            return False
+        return True
+    except Exception as e:
+        _drop_lazy()
+        print(f'ytdlp_source: warning: could not prepare the yt-dlp checkout ({e})')
+        return False
+
+
 def refresh():
     """Clone once, pull otherwise. Returns True when a usable checkout exists.
 
@@ -116,11 +163,13 @@ def refresh():
     --depth 1 keeps the first clone small; pulls stay shallow.
     """
     ok = False
+    if low_memory():
+        _drop_lazy()            # never left describing code a pull is about to change
     try:
         if os.path.isdir(os.path.join(REPO_DIR, '.git')):
             r = subprocess.run(['git', '-C', REPO_DIR, 'pull', '--ff-only'],
                                capture_output=True, text=True,
-                               timeout=_GIT_TIMEOUT, creationflags=_NO_WINDOW)
+                               timeout=_GIT_TIMEOUT, **_background())
             ok = r.returncode == 0
             if not ok:
                 print('ytdlp_source: warning: could not update yt-dlp, '
@@ -128,7 +177,7 @@ def refresh():
         else:
             r = subprocess.run(['git', 'clone', '--depth', '1', _REPO_URL, REPO_DIR],
                                capture_output=True, text=True,
-                               timeout=_GIT_TIMEOUT, creationflags=_NO_WINDOW)
+                               timeout=_GIT_TIMEOUT, **_background())
             ok = r.returncode == 0
             if not ok:
                 print('ytdlp_source: warning: could not clone yt-dlp, '
@@ -137,6 +186,7 @@ def refresh():
     except Exception as e:
         print(f'ytdlp_source: warning: git refresh failed ({e}); '
               'using existing/pip copy')
+    prepare()
     _stamp(0.0 if ok else REFRESH_EVERY - RETRY_AFTER)
     return _checkout_usable()
 
@@ -174,3 +224,17 @@ def popen_env():
         prev = env.get('PYTHONPATH')
         env['PYTHONPATH'] = REPO_DIR + (os.pathsep + prev if prev else '')
     return env
+
+
+def install():
+    """Installer step: fetch and prepare the checkout before the app first
+    runs, so the first import has nothing left to set up. Never fails the
+    install: without a checkout the pip copy is used and the app retries."""
+    with slot():
+        usable = refresh()
+    print('yt-dlp: ready' if usable else 'yt-dlp: could not be fetched now; ScenePlay will try again when it runs')
+    return usable
+
+
+if __name__ == '__main__':
+    install()

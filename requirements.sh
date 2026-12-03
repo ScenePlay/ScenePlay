@@ -10,6 +10,8 @@ sudo apt-get -y install mpv
 # boot if it's missing; mpv does NOT provide the ffmpeg CLI)
 sudo apt-get -y install ffmpeg
 sudo apt-get -y install sqlite3
+# git: ScenePlay keeps yt-dlp current from its git repository
+sudo apt-get -y install git
 # socat is no longer needed (mpv IPC is written by Python since 2.0)
 # pactl: relay_audio_stream's pulse backend (works against pipewire-pulse too;
 # desktop images ship it, Lite/server images don't)
@@ -72,6 +74,13 @@ if is_raspberry_pi; then
     BREAK_SYSTEM_PACKAGES="--break-system-packages"
 fi
 pip3 install -r ~/ScenePlay/requirements.txt $BREAK_SYSTEM_PACKAGES
+
+# yt-dlp: fetch it and do its one-time setup NOW rather than on the first
+# import. On a small box (Pi Zero 2 W) that setup compiles about 1,000 files;
+# doing it while the app is also downloading a song is what hangs the machine.
+# A failure here is not fatal: ScenePlay fetches it later, when idle.
+printf "Preparing yt-dlp (a few minutes on a Pi Zero)\n"
+(cd ~/ScenePlay && python3 -m media.ytdlp_source) || printf "Note: yt-dlp was not prepared; ScenePlay will do it when it runs.\n"
 
 # LED support: led_Run.py runs via `sudo python3` (system Python, not the
 # venv), so its libraries must be installed with sudo — but only on a Pi.

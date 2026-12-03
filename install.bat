@@ -130,6 +130,10 @@ if errorlevel 1 (
 )
 echo [ok] Python packages installed
 
+REM yt-dlp: fetch it now so the first import has nothing left to set up.
+echo [*] Preparing yt-dlp...
+.venv-win\Scripts\python -m media.ytdlp_source
+
 REM ------------------------------------------------------ desktop shortcut --
 choice /c YN /m "Create a desktop shortcut for ScenePlay"
 if !errorlevel! equ 1 (
