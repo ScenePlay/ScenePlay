@@ -62,46 +62,84 @@ class TestCheckUpdates:
 
 
 class TestRunUpdate:
-    def _patch(self, monkeypatch, pull=('Updating 1..2\nFast-forward', ''),
-               pip=('Successfully installed', '')):
-        import types, sys as _sys
+    def _patch(self, monkeypatch, tmp_path, pull=('Updating 1..2\nFast-forward', ''),
+               pip=('Successfully installed', ''), script_out=('done', ''),
+               new_code_reports=True):
+        """Stub every command. The `--post-pull` call (the new process that
+        runs the pulled code) is simulated by running post_pull() here."""
+        import json, types
         monkeypatch.setattr(app_update, 'is_git_install', lambda: True)
+        monkeypatch.setattr(app_update, '_setup_stamp_path',
+                            lambda: str(tmp_path / 'system_setup.json'))
         fake_module(monkeypatch, 'ops.backup_restore',
                     types.SimpleNamespace(create_backup=lambda label: '/x/sceneplay-pre.zip'))
         calls = []
 
-        def fake_run(cmd, timeout=180):
-            calls.append(cmd)
+        def fake_run(cmd, timeout=180, input_text=None):
+            calls.append((cmd, input_text))
             if cmd[:2] == ['git', 'stash']:
                 return 'No local changes to save', ''
             if cmd[:2] == ['git', 'pull']:
                 return pull
+            if cmd[-1] == '--post-pull':
+                if not new_code_reports:
+                    return '', 'Traceback: SyntaxError in the new code'
+                pw = (input_text or '').rstrip('\n') or None
+                return ('pip chatter\n' + app_update.POST_PULL_MARK
+                        + json.dumps(app_update.post_pull(pw))), ''
             if 'pip' in cmd:
                 return pip
+            if cmd[0] == 'sudo':
+                return script_out
             return '', ''
         monkeypatch.setattr(app_update, '_run', fake_run)
         return calls
 
-    def test_happy_path(self, monkeypatch):
-        calls = self._patch(monkeypatch)
+    @staticmethod
+    def _cmds(calls):
+        return [c for c, _ in calls]
+
+    def test_happy_path(self, monkeypatch, tmp_path):
+        calls = self._patch(monkeypatch, tmp_path)
         r = app_update.run_update()
         assert r['ok'] is True
-        assert any(c[:2] == ['git', 'pull'] for c in calls)
-        assert any('pip' in c for c in calls)
+        assert any(c[:2] == ['git', 'pull'] for c in self._cmds(calls))
+        assert any('pip' in c for c in self._cmds(calls))
 
-    def test_pull_failure_stops_before_pip(self, monkeypatch):
-        calls = self._patch(monkeypatch, pull=('', 'fatal: not possible to fast-forward'))
+    def test_post_pull_runs_in_the_new_code(self, monkeypatch, tmp_path):
+        """pip and the setup scripts run from a fresh process started AFTER
+        the pull — the running process holds the old app_update.py."""
+        import sys as _sys
+        calls = self._patch(monkeypatch, tmp_path)
+        app_update.run_update(sudo_password='hunter2')
+        cmds = self._cmds(calls)
+        pull_i = next(i for i, c in enumerate(cmds) if c[:2] == ['git', 'pull'])
+        post_i = next(i for i, c in enumerate(cmds) if c[-1] == '--post-pull')
+        assert post_i > pull_i
+        assert cmds[post_i] == [_sys.executable, '-m', 'ops.app_update', '--post-pull']
+        # the password goes on stdin, never on a command line
+        assert calls[post_i][1] == 'hunter2\n'
+        assert not any('hunter2' in ' '.join(c) for c in cmds)
+
+    def test_new_code_not_reporting_blocks_restart(self, monkeypatch, tmp_path):
+        self._patch(monkeypatch, tmp_path, new_code_reports=False)
         r = app_update.run_update()
         assert r['ok'] is False
-        assert not any('pip' in c for c in calls)   # never reached
+        assert any('SyntaxError' in line for line in r['log'])
 
-    def test_pip_failure_blocks_restart_flag(self, monkeypatch):
-        self._patch(monkeypatch, pip=('', 'ERROR: No matching distribution'))
+    def test_pull_failure_stops_before_pip(self, monkeypatch, tmp_path):
+        calls = self._patch(monkeypatch, tmp_path, pull=('', 'fatal: not possible to fast-forward'))
+        r = app_update.run_update()
+        assert r['ok'] is False
+        assert not any('pip' in c or c[-1] == '--post-pull' for c in self._cmds(calls))
+
+    def test_pip_failure_blocks_restart_flag(self, monkeypatch, tmp_path):
+        self._patch(monkeypatch, tmp_path, pip=('', 'ERROR: No matching distribution'))
         r = app_update.run_update()
         assert r['ok'] is False
 
     def test_backup_failure_stops_everything(self, monkeypatch):
-        import types, sys as _sys
+        import types
 
         def boom(label):
             raise RuntimeError('disk full')
@@ -112,6 +150,64 @@ class TestRunUpdate:
                             lambda cmd, timeout=180: calls.append(cmd) or ('', ''))
         r = app_update.run_update()
         assert r['ok'] is False and calls == []     # no git ops at all
+
+
+@pytest.mark.skipif(__import__('os').name == 'nt', reason='setup scripts are Linux only')
+class TestSetupSteps:
+    """A setup step is pending until it has run once with the current version
+    of its script; sudo refusing it leaves it pending for the next try."""
+
+    def _patch(self, monkeypatch, tmp_path, sudo_out=('done', '')):
+        monkeypatch.setattr(app_update, '_setup_stamp_path',
+                            lambda: str(tmp_path / 'system_setup.json'))
+        calls = []
+
+        def fake_run(cmd, timeout=180, input_text=None):
+            calls.append(cmd)
+            return sudo_out
+        monkeypatch.setattr(app_update, '_run', fake_run)
+        return calls
+
+    def test_fresh_box_has_every_step_pending(self, monkeypatch, tmp_path):
+        self._patch(monkeypatch, tmp_path)
+        names = [n for n, _ in app_update.pending_setup()]
+        assert names == [n for n, _ in app_update.SETUP_STEPS]
+        assert 'setupNetwatch.sh' in names
+
+    def test_ran_steps_are_recorded_and_not_rerun(self, monkeypatch, tmp_path):
+        calls = self._patch(monkeypatch, tmp_path)
+        r = app_update.run_setup_steps()
+        assert r['pending'] == []
+        assert len(calls) == len(app_update.SETUP_STEPS)
+        assert all(c[:2] == ['sudo', '-n'] for c in calls)
+        calls.clear()
+        app_update.run_setup_steps()
+        assert calls == []                          # nothing left to do
+
+    def test_changed_script_runs_again(self, monkeypatch, tmp_path):
+        self._patch(monkeypatch, tmp_path)
+        app_update.run_setup_steps()
+        real = app_update._script_hash
+        monkeypatch.setattr(app_update, '_script_hash',
+                            lambda p: 'new' if p.endswith('setupNetwatch.sh') else real(p))
+        assert [n for n, _ in app_update.pending_setup()] == ['setupNetwatch.sh']
+
+    def test_sudo_refusal_stays_pending(self, monkeypatch, tmp_path):
+        self._patch(monkeypatch, tmp_path, sudo_out=('', 'sudo: a password is required'))
+        r = app_update.run_setup_steps()
+        assert len(r['pending']) == len(app_update.SETUP_STEPS)
+        assert any('SKIPPED' in line for line in r['log'])
+        assert not (tmp_path / 'system_setup.json').exists()
+
+    def test_password_goes_to_sudo_stdin(self, monkeypatch, tmp_path):
+        seen = []
+        monkeypatch.setattr(app_update, '_setup_stamp_path',
+                            lambda: str(tmp_path / 'system_setup.json'))
+        monkeypatch.setattr(app_update, '_run',
+                            lambda cmd, timeout=180, input_text=None:
+                            seen.append((cmd, input_text)) or ('done', ''))
+        app_update.run_setup_steps('pw')
+        assert all(c[:3] == ['sudo', '-S', '-p'] and i == 'pw\n' for c, i in seen)
 
 
 class TestAuthDetection:

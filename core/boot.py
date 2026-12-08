@@ -215,6 +215,17 @@ def start_integrations():
     _backfill_artists_async()
 
     try:
+        # System-setup scripts an update brought but could not run (e.g. the
+        # Wi-Fi fallback hotspot): retried quietly with sudo -n. Never a dev
+        # instance — it must not touch the box's services.
+        import core.config as _config
+        if not _config.DEV:
+            import ops.app_update as _app_update
+            _app_update.start_boot_setup()
+    except Exception as exc:
+        print('System setup check not started: %s' % exc)
+
+    try:
         # Bluetooth speaker watcher: reconnects the chosen speaker and keeps
         # the room's sound on a real output. Never allowed to stop a boot.
         import integrations.bluetooth as _bluetooth

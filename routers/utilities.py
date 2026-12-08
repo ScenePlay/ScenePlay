@@ -312,6 +312,25 @@ def update_run(data: dict = Depends(json_body), user=Depends(get_current_user)):
     return app_update.run_update(sudo_password=data.get('sudo_password') or None)
 
 
+@router.get('/api/update/setup')
+def update_setup_status():
+    """System-setup steps (root scripts) that have not run on this box yet."""
+    import ops.app_update as app_update
+    return {'pending': [t for _, t in app_update.pending_setup()]}
+
+
+@router.post('/api/update/setup')
+def update_setup_run(data: dict = Depends(json_body), user=Depends(get_current_user)):
+    """Finish Setup: run the pending system-setup steps with the system
+    password the DM typed (used once, never stored or logged)."""
+    if not (user is not None and user.is_dm()):
+        raise ApiError(403, 'DM login required.', code='dm_required')
+    if not config.INTEGRATIONS:
+        raise ApiError(409, 'System setup is disabled on this instance.', code='integrations_off')
+    import ops.app_update as app_update
+    return app_update.run_setup_steps(sudo_password=data.get('sudo_password') or None)
+
+
 # ── backups ───────────────────────────────────────────────────────────────────
 
 @open_router.get('/backups/{name}')

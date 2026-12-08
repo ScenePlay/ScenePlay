@@ -53,9 +53,11 @@ function page(d) {
     <p style="font-size:.85em;color:var(--sp-muted);margin:2px 0 6px;">The updater also takes its own safety backup, but that copy stays on this machine — an off-machine copy is safer.</p>
     <p id="update-status" style="font-size:.9em;margin:6px 0;">Checking for updates&hellip;</p>
     <ul id="update-list" style="font-size:.85em;margin:4px 0 8px 18px;display:none;"></ul>
-    <div id="update-sudo-row" style="display:none;margin:6px 0;"><label for="update-sudo" style="font-size:.85em;display:block;margin-bottom:2px;"><b>System (sudo) password — optional.</b> Only one server-setup step needs it (the nginx upload-size fix). Leave it blank and that step is skipped — the update itself still runs. The password is used once and never stored.</label>
+    <div id="update-sudo-row" style="display:none;margin:6px 0;"><label for="update-sudo" style="font-size:.85em;display:block;margin-bottom:2px;"><b>System (sudo) password — optional.</b> Only the system-setup steps need it (nginx upload-size fix, Wi-Fi fallback hotspot). Leave it blank and they are tried without it — the update itself still runs. The password is used once and never stored.</label>
       <input type="password" id="update-sudo" autocomplete="new-password" class="form-control" placeholder="sudo password (optional)" style="max-width:260px;"></div>
     <input type="button" id="update-btn" class="btn btn-primary" value="Update Now" style="display:none;">
+    <p id="setup-status" style="display:none;font-size:.9em;margin:10px 0 4px;"></p>
+    <input type="button" id="setup-btn" class="btn btn-warning" value="Finish Setup" style="display:none;">
     <pre id="update-log" style="display:none;font-size:.78em;white-space:pre-wrap;background:#111;color:#ddd;padding:8px;border-radius:8px;max-height:260px;overflow:auto;margin-top:8px;"></pre>`)}
   ${card('Backup & Restore', html`
     <button type="button" class="btn btn-primary" data-action="/api/v1/backup/run">Create Backup</button>
@@ -289,6 +291,26 @@ export async function mount(outlet, ctx) {
   });
 
   // ── software update ──
+  // System-setup steps an update could not run (they need sudo): shown even
+  // when ScenePlay is up to date, with the same password box.
+  const setupPaint = pending => {
+    const st = $('#setup-status'), sb = $('#setup-btn');
+    if (!pending || !pending.length) { st.style.display = 'none'; sb.style.display = 'none'; return; }
+    st.textContent = 'System setup still to finish: ' + pending.join(', ') + '. Enter the system (sudo) password above and click Finish Setup.';
+    st.style.display = ''; sb.style.display = ''; $('#update-sudo-row').style.display = '';
+  };
+  api.get('/api/update/setup', { quiet: true }).then(r => setupPaint(r.pending)).catch(() => {});
+  ctx.on($('#setup-btn'), 'click', async () => {
+    const sb = $('#setup-btn'), st = $('#setup-status'), logEl = $('#update-log');
+    const sudoInput = $('#update-sudo'); const sudoPw = sudoInput.value; sudoInput.value = '';
+    sb.disabled = true; st.textContent = 'Finishing setup — this can take a few minutes…';
+    try {
+      const r = await api.post('/api/update/setup', { sudo_password: sudoPw }, { quiet: true });
+      if (r.log && r.log.length) { logEl.textContent = r.log.join('\n'); logEl.style.display = ''; }
+      if (r.pending && r.pending.length) setupPaint(r.pending); else { st.textContent = 'System setup is complete.'; sb.style.display = 'none'; }
+    } catch (x) { if (x instanceof ApiError && x.code === 'dm_required') ctx.navigate('/login?next=/utilities'); else st.textContent = 'Setup request failed: ' + x.message; }
+    sb.disabled = false;
+  });
   (async () => {
     const status = $('#update-status'), list = $('#update-list'), btn = $('#update-btn'), logEl = $('#update-log');
     try {

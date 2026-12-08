@@ -3,7 +3,11 @@
 Driven from the Utilities page (DM-only). Flow:
   check_updates()  git fetch, compare HEAD to upstream -> {behind, commits}
   run_update()     safety backup -> git stash -> git pull --ff-only ->
-                   pip install -r requirements.txt -> (Linux) nginx upload fix
+                   then, in a NEW process running the pulled code, post_pull():
+                   pip install -r requirements.txt -> (Linux) pending
+                   system-setup scripts (nginx upload fix, Wi-Fi hotspot)
+  run_setup_steps() the pending system-setup scripts; also retried at every
+                   app start (start_boot_setup) and from the Utilities page
   restart_app()    exit this process; the Linux watchdog relaunches it with
                    the new code, on Windows a detached helper re-runs
                    startApp.bat. restarting.html covers the wait in the UI.
@@ -181,7 +185,58 @@ def run_update(sudo_password=None):
                        'modified; resolve it in a terminal.)')
         return {'ok': False, 'log': log}
 
-    # 4. Python packages — sys.executable IS the venv python
+    # 4+. Everything after the pull runs from the code that was JUST pulled,
+    #     in a fresh Python process. This process still holds the OLD
+    #     app_update.py in memory, so a setup step that ships in the same
+    #     update as its feature (setupNetwatch.sh did) would otherwise be
+    #     downloaded and never run.
+    r = _post_pull_in_new_code(sudo_password)
+    log.extend(r.get('log') or [])
+    if not r.get('ok'):
+        return {'ok': False, 'log': log}
+
+    log.append('Update complete — restarting ScenePlay…')
+    return {'ok': True, 'log': log}
+
+
+# ── after the pull: runs inside the NEW code ─────────────────────────────────
+
+POST_PULL_MARK = 'SP_POST_PULL_RESULT '
+
+
+def _post_pull_in_new_code(sudo_password):
+    """Run post_pull() from the freshly pulled files as `python -m
+    ops.app_update --post-pull`. The password travels on stdin (never argv,
+    never logged); the result comes back as one marked JSON line, because
+    returncodes are unreliable here."""
+    import json
+    out, err = _run([sys.executable, '-m', 'ops.app_update', '--post-pull'],
+                    timeout=1200, input_text=(sudo_password or '') + '\n')
+    for line in reversed((out or '').splitlines()):
+        if line.startswith(POST_PULL_MARK):
+            try:
+                return json.loads(line[len(POST_PULL_MARK):])
+            except ValueError:
+                break
+    tail = ((out or '') + '\n' + (err or '')).strip()[-2000:]
+    return {'ok': False, 'log': [
+        '== Finishing the update FAILED',
+        tail or 'The new code did not report back.',
+        'The new files are downloaded but ScenePlay was NOT restarted. '
+        'Run the update again; if it keeps failing, restore the safety backup.']}
+
+
+def post_pull(sudo_password=None):
+    """pip install, pending system-setup steps, chmod. Always called in a
+    process started from the new code (see _post_pull_in_new_code)."""
+    log = []
+
+    def step(title, text=''):
+        log.append(f'== {title}')
+        if text:
+            log.append(text)
+
+    # Python packages — sys.executable IS the venv python
     out, err = _run([sys.executable, '-m', 'pip', 'install', '-r',
                      'requirements.txt'], timeout=600)
     step('Installing Python packages (pip)', (out + '\n' + err).strip()[-2000:])
@@ -191,42 +246,145 @@ def run_update(sudo_password=None):
         return {'ok': False, 'log': log}
 
     if os.name != 'nt':
-        # 5. idempotent server-setup steps that pull-only boxes would
-        #    otherwise never get: the nginx upload-size fix and the Wi-Fi
-        #    fallback hotspot service (Pi + NetworkManager only; the script
-        #    skips itself elsewhere). Best-effort — nginx may be absent.
-        # sudo must NEVER prompt on the server's terminal (that leaves the
-        # web request hanging on an invisible password prompt): -S reads the
-        # password the web page supplied from stdin, -n fails fast instead
-        # of prompting when no password was given.
-        for script_name, title in (('fixNginxUploadSize.sh', 'nginx upload-size fix'),
-                                   ('setupNetwatch.sh', 'Wi-Fi fallback hotspot setup')):
-            script = os.path.join(REPO_ROOT, 'supportFiles', script_name)
-            if not os.path.isfile(script):
-                continue
-            if sudo_password:
-                out, err = _run(['sudo', '-S', '-p', '', 'bash', script],
-                                timeout=120, input_text=sudo_password + '\n')
-            else:
-                out, err = _run(['sudo', '-n', 'bash', script], timeout=120)
-            if _sudo_blocked(out, err):
-                step(f'{title} SKIPPED — sudo needs your system '
-                     'password' + (' (the one entered was not accepted)'
-                                   if sudo_password else '') + '.',
-                     'The update itself is unaffected. To apply this step, enter '
-                     'your system password in the update box and run the update '
-                     'again, or run in a terminal: '
-                     f'sudo bash supportFiles/{script_name}')
-            else:
-                step(f'{title} (best-effort)', out or err)
-        # 6. new shell scripts must stay executable — every folder that holds
+        r = run_setup_steps(sudo_password)
+        log.extend(r['log'])
+        # new shell scripts must stay executable — every folder that holds
         # one (media/mpv.sh is the video player; a non-executable copy means
         # video starts with no mpv at all)
         _run(['bash', '-c', 'chmod +x *.sh media/*.sh ops/*.sh scripts/*.sh '
                             'supportFiles/*.sh processMedia/*.sh 2>/dev/null'])
-
-    log.append('Update complete — restarting ScenePlay…')
     return {'ok': True, 'log': log}
+
+
+# ── system-setup steps (root scripts) ────────────────────────────────────────
+# Idempotent server-setup scripts that pull-only boxes would otherwise never
+# get. Each one that has run is recorded in instance/system_setup.json with a
+# hash of the script, so a step is "pending" until it has run once AND again
+# whenever the script changes. Pending steps are retried by the updater, at
+# every app start (sudo -n: works on a Pi's default password-less sudo) and
+# from Utilities -> Software Update (with the system password) — no terminal
+# needed. A step counts as done once it ran at all: the scripts skip
+# themselves where they don't apply (no nginx, not a Pi, no NetworkManager).
+
+SETUP_STEPS = (
+    ('fixNginxUploadSize.sh', 'nginx upload-size fix'),
+    ('setupNetwatch.sh', 'Wi-Fi fallback hotspot setup'),
+)
+
+_setup_lock = threading.Lock()
+
+
+def _setup_stamp_path():
+    try:
+        import core.config as config
+        base = config.INSTANCE_DIR
+    except Exception:
+        base = os.path.join(REPO_ROOT, 'instance')
+    return os.path.join(base, 'system_setup.json')
+
+
+def _load_setup_stamp():
+    import json
+    try:
+        with open(_setup_stamp_path(), encoding='utf-8') as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_setup_stamp(stamp):
+    import json
+    path = _setup_stamp_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(stamp, f, indent=1, sort_keys=True)
+    os.replace(tmp, path)
+
+
+def _script_hash(path):
+    import hashlib
+    with open(path, 'rb') as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def pending_setup():
+    """[(script_name, title)] for steps that have not run with the current
+    version of their script. Always empty on Windows."""
+    if os.name == 'nt':
+        return []
+    stamp = _load_setup_stamp()
+    pending = []
+    for name, title in SETUP_STEPS:
+        script = os.path.join(REPO_ROOT, 'supportFiles', name)
+        if os.path.isfile(script) and stamp.get(name) != _script_hash(script):
+            pending.append((name, title))
+    return pending
+
+
+def run_setup_steps(sudo_password=None):
+    """Run every pending setup step. sudo must NEVER prompt on the server's
+    terminal (that leaves the web request hanging on an invisible password
+    prompt): -S reads the password the web page supplied from stdin, -n fails
+    fast instead of prompting when no password was given.
+    Returns {log, pending} — pending lists the titles still not done."""
+    log = []
+    with _setup_lock:
+        for name, title in pending_setup():
+            script = os.path.join(REPO_ROOT, 'supportFiles', name)
+            if sudo_password:
+                out, err = _run(['sudo', '-S', '-p', '', 'bash', script],
+                                timeout=600, input_text=sudo_password + '\n')
+            else:
+                out, err = _run(['sudo', '-n', 'bash', script], timeout=600)
+            if _sudo_blocked(out, err):
+                log.append(f'== {title} SKIPPED — sudo needs your system password'
+                           + (' (the one entered was not accepted)' if sudo_password else '')
+                           + '.')
+                log.append('Nothing else is affected. After the restart, Utilities -> '
+                           'Software Update offers a "Finish Setup" button for it.')
+                continue
+            log.append(f'== {title}')
+            if out or err:
+                log.append((out or err)[-2000:])
+            stamp = _load_setup_stamp()
+            stamp[name] = _script_hash(script)
+            _save_setup_stamp(stamp)
+        pending = [t for _, t in pending_setup()]
+    return {'log': log, 'pending': pending}
+
+
+def start_boot_setup(delay=20.0):
+    """At app start, quietly retry any pending setup step with sudo -n (a
+    Raspberry Pi's default user needs no sudo password). Anything sudo
+    refuses stays pending for the Utilities page. Linux only."""
+    if os.name == 'nt' or not pending_setup():
+        return
+
+    def _go():
+        try:
+            r = run_setup_steps(None)
+            for line in r['log']:
+                print('system setup: ' + line)
+            if r['pending']:
+                print('system setup: still pending (needs the system password, '
+                      'Utilities -> Software Update): ' + ', '.join(r['pending']))
+        except Exception as exc:
+            print('system setup: not run: %s' % exc)
+    t = threading.Timer(delay, _go)
+    t.daemon = True
+    t.start()
+
+
+if __name__ == '__main__' and sys.argv[1:] == ['--post-pull']:
+    import json as _json
+    _pw = sys.stdin.readline().rstrip('\r\n') or None
+    try:
+        _res = post_pull(_pw)
+    except Exception as _exc:
+        _res = {'ok': False, 'log': ['== Finishing the update FAILED', repr(_exc)]}
+    print(POST_PULL_MARK + _json.dumps(_res), flush=True)
 
 
 def restart_app(delay=3.0):
