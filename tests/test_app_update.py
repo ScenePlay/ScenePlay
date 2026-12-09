@@ -3,6 +3,8 @@ under the SIGCHLD reaper) and the check/run decision flow with subprocess
 stubbed out — no network, no real git operations.
 """
 
+import json
+
 import pytest
 
 from tests.conftest import fake_module
@@ -157,27 +159,31 @@ class TestSetupSteps:
     """A setup step is pending until it has run once with the current version
     of its script; sudo refusing it leaves it pending for the next try."""
 
-    def _patch(self, monkeypatch, tmp_path, sudo_out=('done', '')):
+    def _patch(self, monkeypatch, tmp_path, sudo_out=('done', ''),
+               pip_out=('Requirement already satisfied: fastapi', ''), packages_done=True):
         monkeypatch.setattr(app_update, '_setup_stamp_path',
                             lambda: str(tmp_path / 'system_setup.json'))
+        if packages_done:
+            app_update._save_setup_stamp(
+                {'requirements.txt': app_update._script_hash(app_update._requirements_path())})
         calls = []
 
         def fake_run(cmd, timeout=180, input_text=None):
             calls.append(cmd)
-            return sudo_out
+            return pip_out if 'pip' in cmd else sudo_out
         monkeypatch.setattr(app_update, '_run', fake_run)
         return calls
 
     def test_fresh_box_has_every_step_pending(self, monkeypatch, tmp_path):
-        self._patch(monkeypatch, tmp_path)
+        self._patch(monkeypatch, tmp_path, packages_done=False)
         names = [n for n, _ in app_update.pending_setup()]
-        assert names == [n for n, _ in app_update.SETUP_STEPS]
+        assert names == ['requirements.txt'] + [n for n, _ in app_update.SETUP_STEPS]
         assert 'setupNetwatch.sh' in names
 
     def test_ran_steps_are_recorded_and_not_rerun(self, monkeypatch, tmp_path):
         calls = self._patch(monkeypatch, tmp_path)
         r = app_update.run_setup_steps()
-        assert r['pending'] == []
+        assert r['pending'] == [] and r['restart'] is False
         assert len(calls) == len(app_update.SETUP_STEPS)
         assert all(c[:2] == ['sudo', '-n'] for c in calls)
         calls.clear()
@@ -192,17 +198,46 @@ class TestSetupSteps:
                             lambda p: 'new' if p.endswith('setupNetwatch.sh') else real(p))
         assert [n for n, _ in app_update.pending_setup()] == ['setupNetwatch.sh']
 
+    def test_unfinished_package_install_is_finished_and_asks_for_a_restart(self, monkeypatch, tmp_path):
+        """An update the DM broke out of: code pulled, packages never installed."""
+        calls = self._patch(monkeypatch, tmp_path, packages_done=False,
+                            pip_out=('Successfully installed PyChromecast-14.1.1', ''))
+        r = app_update.run_setup_steps()
+        assert any('pip' in c for c in calls)
+        assert r['restart'] is True and 'Python packages' not in r['pending']
+        assert not app_update.packages_pending()
+
+    def test_already_installed_packages_need_no_restart(self, monkeypatch, tmp_path):
+        self._patch(monkeypatch, tmp_path, packages_done=False)
+        r = app_update.run_setup_steps()
+        assert r['restart'] is False and not app_update.packages_pending()
+
+    def test_failed_package_install_stays_pending_and_never_restarts(self, monkeypatch, tmp_path):
+        self._patch(monkeypatch, tmp_path, packages_done=False,
+                    pip_out=('', 'ERROR: Could not build wheels for zeroconf'))
+        r = app_update.run_setup_steps()
+        assert 'Python packages' in r['pending'] and r['restart'] is False
+        assert any('FAILED' in line for line in r['log'])
+
+    def test_changed_requirements_make_packages_pending_again(self, monkeypatch, tmp_path):
+        self._patch(monkeypatch, tmp_path)
+        assert not app_update.packages_pending()
+        real = app_update._script_hash
+        monkeypatch.setattr(app_update, '_script_hash',
+                            lambda p: 'new' if p.endswith('requirements.txt') else real(p))
+        assert app_update.packages_pending()
+
     def test_sudo_refusal_stays_pending(self, monkeypatch, tmp_path):
         self._patch(monkeypatch, tmp_path, sudo_out=('', 'sudo: a password is required'))
         r = app_update.run_setup_steps()
         assert len(r['pending']) == len(app_update.SETUP_STEPS)
         assert any('SKIPPED' in line for line in r['log'])
-        assert not (tmp_path / 'system_setup.json').exists()
+        recorded = json.loads((tmp_path / 'system_setup.json').read_text())
+        assert set(recorded) == {'requirements.txt'}      # no script recorded
 
     def test_password_goes_to_sudo_stdin(self, monkeypatch, tmp_path):
         seen = []
-        monkeypatch.setattr(app_update, '_setup_stamp_path',
-                            lambda: str(tmp_path / 'system_setup.json'))
+        self._patch(monkeypatch, tmp_path)
         monkeypatch.setattr(app_update, '_run',
                             lambda cmd, timeout=180, input_text=None:
                             seen.append((cmd, input_text)) or ('done', ''))
@@ -263,3 +298,37 @@ class TestAuthDetection:
         d = app_update.run_update()
         assert d['ok'] is False
         assert app_update.GIT_LOGIN_HELP in d['log']
+
+
+class TestEndpoints:
+    """The box restarts itself after a good update: a DM who closed the page
+    during a slow update must not leave old code running on new files."""
+
+    def _post(self, client, path, token):
+        from conftest import auth
+        return client.post(path, json={}, headers=auth(token))
+
+    def test_good_update_restarts_without_the_page(self, client, dm_token, monkeypatch):
+        restarts = []
+        monkeypatch.setattr(app_update, 'run_update', lambda sudo_password=None: {'ok': True, 'log': []})
+        monkeypatch.setattr(app_update, 'restart_app', lambda delay=3.0: restarts.append(delay))
+        assert self._post(client, '/api/update/run', dm_token).json()['ok'] is True
+        assert restarts == [5.0]
+
+    def test_failed_update_does_not_restart(self, client, dm_token, monkeypatch):
+        restarts = []
+        monkeypatch.setattr(app_update, 'run_update', lambda sudo_password=None: {'ok': False, 'log': []})
+        monkeypatch.setattr(app_update, 'restart_app', lambda delay=3.0: restarts.append(delay))
+        self._post(client, '/api/update/run', dm_token)
+        assert restarts == []
+
+    def test_finish_setup_restarts_only_after_new_packages(self, client, dm_token, monkeypatch):
+        import core.config as config
+        restarts = []
+        monkeypatch.setattr(config, 'INTEGRATIONS', True)
+        monkeypatch.setattr(app_update, 'restart_app', lambda delay=3.0: restarts.append(delay))
+        for flag in (False, True):
+            monkeypatch.setattr(app_update, 'run_setup_steps',
+                                lambda sudo_password=None, f=flag: {'log': [], 'pending': [], 'restart': f})
+            self._post(client, '/api/update/setup', dm_token)
+        assert restarts == [5.0]

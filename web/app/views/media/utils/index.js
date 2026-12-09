@@ -307,6 +307,7 @@ export async function mount(outlet, ctx) {
     try {
       const r = await api.post('/api/update/setup', { sudo_password: sudoPw }, { quiet: true });
       if (r.log && r.log.length) { logEl.textContent = r.log.join('\n'); logEl.style.display = ''; }
+      if (r.restart) { st.textContent = 'Packages installed — restarting ScenePlay…'; ctx.after(1500, () => { location.href = '/restarting.html'; }); return; }
       if (r.pending && r.pending.length) setupPaint(r.pending); else { st.textContent = 'System setup is complete.'; sb.style.display = 'none'; }
     } catch (x) { if (x instanceof ApiError && x.code === 'dm_required') ctx.navigate('/login?next=/utilities'); else st.textContent = 'Setup request failed: ' + x.message; }
     sb.disabled = false;
@@ -330,7 +331,7 @@ export async function mount(outlet, ctx) {
         const r = await api.post('/api/update/run', { sudo_password: sudoPw }, { quiet: true });
         if (r.log) { logEl.textContent = r.log.join('\n'); logEl.style.display = ''; }
         if (r.error) { status.textContent = r.error; btn.disabled = false; return; }
-        if (r.ok) { status.textContent = 'Update complete — restarting…'; ctx.after(1500, async () => { try { await api.post('/api/v1/system/restart'); } catch (x) {} location.href = '/restarting.html'; }); }
+        if (r.ok) { status.textContent = 'Update complete — restarting…'; ctx.after(1500, () => { location.href = '/restarting.html'; }); }   // the server restarts itself
         else { status.textContent = 'Update failed — nothing was restarted. Details below.'; btn.disabled = false; }
       } catch (x) { if (x instanceof ApiError && x.code === 'dm_required') ctx.navigate('/login?next=/utilities'); else status.textContent = 'Update request failed: ' + x.message; btn.disabled = false; }
     });

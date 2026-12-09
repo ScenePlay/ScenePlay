@@ -236,13 +236,13 @@ def post_pull(sudo_password=None):
         if text:
             log.append(text)
 
-    # Python packages — sys.executable IS the venv python
-    out, err = _run([sys.executable, '-m', 'pip', 'install', '-r',
-                     'requirements.txt'], timeout=600)
-    step('Installing Python packages (pip)', (out + '\n' + err).strip()[-2000:])
-    if pip_failed(out, err):
+    ok, text, _ = _pip_install()
+    step('Installing Python packages (pip)', text)
+    if not ok:
         log.append('Package install failed — NOT restarting. The previous '
-                   'code is still running; fix the error above and retry.')
+                   'code is still running; fix the error above and retry. '
+                   'If the update is no longer offered, Utilities -> Software '
+                   'Update shows "Finish Setup" for the packages.')
         return {'ok': False, 'log': log}
 
     if os.name != 'nt':
@@ -254,6 +254,40 @@ def post_pull(sudo_password=None):
         _run(['bash', '-c', 'chmod +x *.sh media/*.sh ops/*.sh scripts/*.sh '
                             'supportFiles/*.sh processMedia/*.sh 2>/dev/null'])
     return {'ok': True, 'log': log}
+
+
+# ── Python packages: the same confirmation as the setup steps ────────────────
+# A pip install that finished is recorded (hash of requirements.txt) in the
+# same file as the setup steps. An update the DM broke out of, or a box that
+# restarted mid-install, leaves new code with its packages missing — and the
+# Update button is gone, because the code is already pulled. The record makes
+# the packages a pending step: retried at app start (no sudo needed) and from
+# Finish Setup, followed by a restart so the app loads them.
+
+PIP_STEP = ('requirements.txt', 'Python packages')
+
+
+def _requirements_path():
+    return os.path.join(REPO_ROOT, 'requirements.txt')
+
+
+def packages_pending():
+    path = _requirements_path()
+    return os.path.isfile(path) and _load_setup_stamp().get(PIP_STEP[0]) != _script_hash(path)
+
+
+def _pip_install():
+    """pip install -r requirements.txt with this venv's python. Returns
+    (ok, log text, installed_something). A success is recorded."""
+    out, err = _run([sys.executable, '-m', 'pip', 'install', '-r',
+                     'requirements.txt'], timeout=1200)
+    text = (out + '\n' + err).strip()[-2000:]
+    if pip_failed(out, err):
+        return False, text, False
+    stamp = _load_setup_stamp()
+    stamp[PIP_STEP[0]] = _script_hash(_requirements_path())
+    _save_setup_stamp(stamp)
+    return True, text, 'successfully installed' in (out or '').lower()
 
 
 # ── system-setup steps (root scripts) ────────────────────────────────────────
@@ -310,12 +344,12 @@ def _script_hash(path):
 
 
 def pending_setup():
-    """[(script_name, title)] for steps that have not run with the current
-    version of their script. Always empty on Windows."""
+    """[(name, title)] for steps that have not run with the current version of
+    their script (Python packages first). Always empty on Windows."""
     if os.name == 'nt':
         return []
     stamp = _load_setup_stamp()
-    pending = []
+    pending = [PIP_STEP] if packages_pending() else []
     for name, title in SETUP_STEPS:
         script = os.path.join(REPO_ROOT, 'supportFiles', name)
         if os.path.isfile(script) and stamp.get(name) != _script_hash(script):
@@ -328,10 +362,20 @@ def run_setup_steps(sudo_password=None):
     terminal (that leaves the web request hanging on an invisible password
     prompt): -S reads the password the web page supplied from stdin, -n fails
     fast instead of prompting when no password was given.
-    Returns {log, pending} — pending lists the titles still not done."""
+    Returns {log, pending, restart} — pending lists the titles still not done;
+    restart is True when new Python packages went in (the app must restart to
+    load them)."""
     log = []
+    restart = False
     with _setup_lock:
         for name, title in pending_setup():
+            if (name, title) == PIP_STEP:
+                ok, text, installed = _pip_install()
+                log.append(f'== {title}' + ('' if ok else ' FAILED'))
+                if text:
+                    log.append(text)
+                restart = restart or (ok and installed)
+                continue
             script = os.path.join(REPO_ROOT, 'supportFiles', name)
             if sudo_password:
                 out, err = _run(['sudo', '-S', '-p', '', 'bash', script],
@@ -352,7 +396,9 @@ def run_setup_steps(sudo_password=None):
             stamp[name] = _script_hash(script)
             _save_setup_stamp(stamp)
         pending = [t for _, t in pending_setup()]
-    return {'log': log, 'pending': pending}
+    # Never restart while the packages still read pending: no restart loop.
+    return {'log': log, 'pending': pending,
+            'restart': restart and PIP_STEP[1] not in pending}
 
 
 def start_boot_setup(delay=20.0):
@@ -368,23 +414,16 @@ def start_boot_setup(delay=20.0):
             for line in r['log']:
                 print('system setup: ' + line)
             if r['pending']:
-                print('system setup: still pending (needs the system password, '
-                      'Utilities -> Software Update): ' + ', '.join(r['pending']))
+                print('system setup: still pending (Utilities -> Software '
+                      'Update -> Finish Setup): ' + ', '.join(r['pending']))
+            if r['restart']:
+                print('system setup: new Python packages installed — restarting ScenePlay')
+                restart_app(3.0)
         except Exception as exc:
             print('system setup: not run: %s' % exc)
     t = threading.Timer(delay, _go)
     t.daemon = True
     t.start()
-
-
-if __name__ == '__main__' and sys.argv[1:] == ['--post-pull']:
-    import json as _json
-    _pw = sys.stdin.readline().rstrip('\r\n') or None
-    try:
-        _res = post_pull(_pw)
-    except Exception as _exc:
-        _res = {'ok': False, 'log': ['== Finishing the update FAILED', repr(_exc)]}
-    print(POST_PULL_MARK + _json.dumps(_res), flush=True)
 
 
 def restart_app(delay=3.0):
@@ -403,3 +442,13 @@ def restart_app(delay=3.0):
                 pass
         os._exit(0)
     threading.Timer(delay, _die).start()
+
+
+if __name__ == '__main__' and sys.argv[1:] == ['--post-pull']:
+    import json as _json
+    _pw = sys.stdin.readline().rstrip('\r\n') or None
+    try:
+        _res = post_pull(_pw)
+    except Exception as _exc:
+        _res = {'ok': False, 'log': ['== Finishing the update FAILED', repr(_exc)]}
+    print(POST_PULL_MARK + _json.dumps(_res), flush=True)

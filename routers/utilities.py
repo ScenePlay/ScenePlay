@@ -309,7 +309,13 @@ def update_run(data: dict = Depends(json_body), user=Depends(get_current_user)):
     if not (user is not None and user.is_dm()):
         raise ApiError(403, 'DM login required.', code='dm_required')
     import ops.app_update as app_update
-    return app_update.run_update(sudo_password=data.get('sudo_password') or None)
+    result = app_update.run_update(sudo_password=data.get('sudo_password') or None)
+    if result.get('ok'):
+        # Restart from here, not only when the page asks: a DM who closed the
+        # page during a slow update (a Pi Zero takes minutes) would otherwise
+        # leave the box running the old code on top of the new files.
+        app_update.restart_app(5.0)
+    return result
 
 
 @router.get('/api/update/setup')
@@ -328,7 +334,10 @@ def update_setup_run(data: dict = Depends(json_body), user=Depends(get_current_u
     if not config.INTEGRATIONS:
         raise ApiError(409, 'System setup is disabled on this instance.', code='integrations_off')
     import ops.app_update as app_update
-    return app_update.run_setup_steps(sudo_password=data.get('sudo_password') or None)
+    result = app_update.run_setup_steps(sudo_password=data.get('sudo_password') or None)
+    if result.get('restart'):
+        app_update.restart_app(5.0)     # new packages load only in a new process
+    return result
 
 
 # ── backups ───────────────────────────────────────────────────────────────────
