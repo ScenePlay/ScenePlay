@@ -1006,3 +1006,83 @@ def test_state_carries_the_newest_rolls_live_blank_and_idle(client, dm_token, li
     table.clear_view()
     blank = _state(client).json()
     assert blank['live'] is False and blank['rolls'] == live['rolls']
+
+
+# ── Chromecast targets (integrations/table_cast.py stubbed) ──────────────────
+
+from integrations import table_cast as _tc  # noqa: E402
+
+_CAST = 'cast:11111111-2222-3333-4444-555555555555'
+
+
+@pytest.fixture()
+def cast_stub(monkeypatch):
+    calls = {'open': [], 'close': [], 'current': None, 'refuse': None}
+
+    def op(target):
+        calls['open'].append(target)
+        if calls['refuse']:
+            return {'ok': False, 'error': calls['refuse']}
+        calls['current'] = target
+        return {'ok': True}
+
+    def cl(target):
+        calls['close'].append(target)
+        if calls['current'] == target:
+            calls['current'] = None
+        return {'ok': True}
+
+    monkeypatch.setattr(_tc, 'devices', lambda: [{'id': _CAST, 'label': 'Living Room TV (Chromecast)'}])
+    monkeypatch.setattr(_tc, 'open_cast', op)
+    monkeypatch.setattr(_tc, 'close_cast', cl)
+    monkeypatch.setattr(_tc, 'current', lambda: calls['current'])
+    return calls
+
+
+def test_displays_list_chromecasts_last(client, dm_token, launcher_stub, cast_stub):
+    body = client.get('/ttrpg/table/displays', headers=auth(dm_token)).json()
+    assert body['displays'][0] == {'id': 'local', 'label': 'This machine'}
+    assert body['displays'][-1] == {'id': _CAST, 'label': 'Living Room TV (Chromecast)'}
+
+
+def test_open_and_close_on_a_chromecast(client, dm_token, launcher_stub, cast_stub):
+    r = _post(client, '/ttrpg/table/display/open', {'target': _CAST}, dm_token)
+    assert r.json() == {'ok': True, 'open_on': _CAST}
+    assert cast_stub['open'] == [_CAST] and launcher_stub['open'] == []
+    r = _post(client, '/ttrpg/table/display/close', {'target': _CAST}, dm_token)
+    assert r.json() == {'ok': True, 'open_on': None} and cast_stub['close'] == [_CAST]
+
+
+def test_chromecast_refusal_is_shown_to_the_dm(client, dm_token, launcher_stub, cast_stub):
+    cast_stub['refuse'] = 'That Chromecast is not on the network right now.'
+    r = _post(client, '/ttrpg/table/display/open', {'target': _CAST}, dm_token)
+    assert r.status_code == 502 and 'not on the network' in r.text
+
+
+def test_switching_from_local_to_a_chromecast_closes_the_kiosk(client, dm_token, launcher_stub, cast_stub):
+    _post(client, '/ttrpg/table/display/open', {'target': 'local'}, dm_token)
+    r = _post(client, '/ttrpg/table/display/open', {'target': _CAST}, dm_token)
+    assert r.json()['open_on'] == _CAST and launcher_stub['close'] == 1
+
+
+def test_cast_from_before_a_restart_reads_open(client, dm_token, launcher_stub, cast_stub):
+    cast_stub['current'] = _CAST            # table_cast resumed it from its saved file
+    assert client.get('/ttrpg/table/displays', headers=auth(dm_token)).json()['open_on'] == _CAST
+    cast_stub['current'] = None
+    assert client.get('/ttrpg/table/displays', headers=auth(dm_token)).json()['open_on'] is None
+
+
+def test_state_carries_the_app_version_and_reports_the_page_alive(client, monkeypatch):
+    from version import __version__
+    seen = []
+    monkeypatch.setattr(_tc, 'saw_page', seen.append)
+    body = client.get(f'/ttrpg/table/state?t={table.table_token()}').json()
+    assert body['version'] == __version__
+    assert seen and seen[0]                 # the caller's address
+
+
+def test_state_with_a_bad_token_reports_nothing_alive(client, monkeypatch):
+    seen = []
+    monkeypatch.setattr(_tc, 'saw_page', seen.append)
+    assert client.get('/ttrpg/table/state?t=x').status_code == 403
+    assert seen == []

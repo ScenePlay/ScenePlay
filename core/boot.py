@@ -226,6 +226,14 @@ def start_integrations():
         print('System setup check not started: %s' % exc)
 
     try:
+        # Chromecast table display: device discovery, and the cast the DM
+        # left open before this restart is watched (re-cast if it stopped).
+        import integrations.table_cast as _table_cast
+        _table_cast.start()
+    except Exception as exc:
+        print('Chromecast table display not started: %s' % exc)
+
+    try:
         # Bluetooth speaker watcher: reconnects the chosen speaker and keeps
         # the room's sound on a real output. Never allowed to stop a boot.
         import integrations.bluetooth as _bluetooth

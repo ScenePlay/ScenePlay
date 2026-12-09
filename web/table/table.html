@@ -563,12 +563,19 @@
 
 
   let stateBusy = false, stateAgain = false;
+  let appVersion = null;   // ScenePlay version this page was loaded under
   function pollState() {
     if (stateBusy) { stateAgain = true; return; }
     stateBusy = true;
     const t = ticket++;
     getJson(STATE_URL).then(d => {
       if (!d || typeof d !== 'object') return;
+      // ScenePlay was updated while this page stayed open (a TV or kiosk nobody
+      // touches): load the new page rather than run old code against new data.
+      if (d.version) {
+        if (appVersion && d.version !== appVersion) { location.reload(); return; }
+        appVersion = d.version;
+      }
       state = d;
       if (d.live && d.view) takeView(d.view, t);
       try { showRolls(d.rolls); } catch (e) { console.warn('table: dice failed', e); }

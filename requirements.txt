@@ -25,6 +25,9 @@ yt-dlp
 # AI control (MCP server at /mcp, off until Utilities -> AI Control turns it on). Optional at
 # runtime: without it /mcp is simply absent. 2.x renamed FastMCP to MCPServer; do not drop below 2.
 mcp~=2.3
+# Table display on a Chromecast / Google TV (integrations/table_cast.py): finds the TV over
+# mDNS and asks it to open the table page. Optional at runtime: without it the option is absent.
+pychromecast~=14.1
 # Volume backends are OS-specific: PulseAudio on Linux, Core Audio on Windows.
 pulsectl~=24.12.0; sys_platform == "linux"
 # pycaw uses single-segment date versions, which ~= rejects — pin exactly.

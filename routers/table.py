@@ -20,7 +20,8 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import FileResponse
 
 import core.config as config
-from integrations import table_display
+from version import __version__
+from integrations import table_cast, table_display
 from routers._util import json_body
 from security.deps import ApiError, require_dm
 from sql import appsettingGet, appsettingSet
@@ -316,10 +317,19 @@ def _table_title(sess):
 
 
 @router.get('/state')
-def table_state(t: str = ''):
+def table_state(request: Request, t: str = ''):
     """What the table screen draws: the OBS map state minus everything OBS-only
-    or DM-only, with fog-hidden tokens already dropped."""
+    or DM-only, with fog-hidden tokens already dropped. `version` is the app
+    version: an open page reloads itself when it changes (after an update)."""
     check_table_token(t)
+    # A cast TV's page proves it is still alive by asking here (table_cast watcher).
+    table_cast.saw_page(request.client.host if request.client else None)
+    out = _table_state()
+    out['version'] = __version__
+    return out
+
+
+def _table_state():
     from models.ttrpg import tblSessions
     import routers.obs as obs
     sess = tblSessions.query.filter_by(status='active').first()
@@ -458,9 +468,15 @@ def displays(user=Depends(require_dm)):
             _open_on = None
         elif _open_on is None and st['open'] and st['url'] == _local_url():
             _open_on = 'local'      # opened here before a restart lost _open_on
+        cast = table_cast.current()
+        if _open_on and _open_on.startswith(table_cast.PREFIX) and _open_on != cast:
+            _open_on = None
+        elif _open_on is None and cast:
+            _open_on = cast         # cast before a restart lost _open_on
         current = _open_on
     out = [{'id': 'local', 'label': 'This machine'}]
     out += [{'id': ip, 'label': label} for ip, label in _remote_boxes().items()]
+    out += table_cast.devices()
     return {'displays': out, 'open_on': current}
 
 
@@ -495,7 +511,11 @@ def _remote_call(target, action):
 
 
 def _act(action, target):
-    if target == 'local':
+    if target.startswith(table_cast.PREFIX):
+        res = table_cast.open_cast(target) if action == 'open' else table_cast.close_cast(target)
+        if not res.get('ok'):
+            raise ApiError(502, res.get('error') or 'The Chromecast refused.', code='display_refused')
+    elif target == 'local':
         if action == 'open':
             res = table_display.open_display(_local_url())
         else:

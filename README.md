@@ -466,6 +466,12 @@ A second screen (TV or projector) that shows the live battle map to the players.
   - Both boxes need this version.
   - On the display box, run a device scan once so it knows the DM's box.
   - Only the box that opened the display can close it.
+- **Chromecast / Google TV:** TVs on the same network appear in **Show table on** as "<name> (Chromecast)". Open casts the table page to the TV; Close stops it.
+  - The ScenePlay box does the casting, so the DM can use any laptop, tablet or phone.
+  - It keeps the TV on the table: after a ScenePlay restart, an update or a new IP address it casts again, and the page reloads itself after an update.
+  - It never wakes a TV that is off or on another input. If someone casts something else (YouTube), ScenePlay leaves the TV alone until Open is pressed again.
+  - Needs the TV and the box on the same network (no guest Wi-Fi). Scene videos do not show on a cast TV.
+  - Apple TV cannot be told to open a page: mirror the copied link from an iPhone, iPad or Mac instead.
 - **Any browser:** paste the copied link into a browser on any device.
 - **`?rotate=90|180|270`:** add to the link for a sideways or overhead projector.
 - **Video:** a scene video should cover the table while it plays and the table should return when it ends (expected; check it on your hardware).
