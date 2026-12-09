@@ -44,6 +44,9 @@ _taken = False      # another app took the device: leave it alone until Open
 _last_cast = 0.0    # time.monotonic() of the last cast
 _backend = None     # _Pychromecast once started; tests put a fake here
 _watcher = None
+_start_problem = None   # why discovery did not start: 'missing' or an error text
+_started_at = None      # time.monotonic() when discovery started
+SEARCH_S = 30           # "searching" for this long after start, then "none found"
 
 
 # ── the pychromecast side, kept behind one small class so tests can fake it ──
@@ -57,10 +60,20 @@ class _Pychromecast:
         self._pc = pychromecast
         self._zconf = zeroconf.Zeroconf()
         self._browser = pychromecast.discovery.CastBrowser(
-            pychromecast.discovery.SimpleCastListener(), self._zconf)
+            pychromecast.discovery.SimpleCastListener(add_callback=self._found), self._zconf)
         self._browser.start_discovery()
         self._cast = None
         self._cast_uuid = None
+
+    def _found(self, uuid, service):
+        info = self._browser.devices.get(uuid)
+        if info is not None:
+            print('table cast: found %r (%s, %s) at %s' % (info.friendly_name, info.model_name,
+                                                          info.cast_type, info.host))
+
+    def everything(self):
+        """[(name, cast_type)] of every cast device found, speakers and groups too."""
+        return [(i.friendly_name or i.host, i.cast_type) for i in list(self._browser.devices.values())]
 
     def devices(self):
         """[{'uuid', 'name', 'host', 'model'}] — video devices only (no speakers, no groups)."""
@@ -200,6 +213,36 @@ def devices():
     return out
 
 
+def discovery_status():
+    """What the DM's Table block says about Chromecasts:
+    {'state': off|missing|error|searching|none|ready, 'count', 'others', 'detail'}.
+    'others' names devices found that cannot show a page (speakers, groups)."""
+    out = {'state': 'off', 'count': 0, 'others': [], 'detail': ''}
+    if not config.INTEGRATIONS:
+        return out
+    if _backend is None:
+        if _start_problem == 'missing':
+            out['state'] = 'missing'
+        elif _start_problem:
+            out.update(state='error', detail=_start_problem)
+        else:
+            out['state'] = 'searching'           # boot has not reached start() yet
+        return out
+    try:
+        count = len(_backend.devices())
+        others = [n for n, kind in _backend.everything() if (kind or 'cast') != 'cast']
+    except Exception as exc:
+        return dict(out, state='error', detail=str(exc))
+    out.update(count=count, others=others)
+    if count:
+        out['state'] = 'ready'
+    elif _started_at is not None and time.monotonic() - _started_at < SEARCH_S:
+        out['state'] = 'searching'
+    else:
+        out['state'] = 'none'
+    return out
+
+
 def current():
     """'cast:<uuid>' while the table is cast to a device, else None."""
     with _lock:
@@ -335,14 +378,21 @@ def _ensure_watcher():
 
 def start():
     """Boot (core.boot.start_integrations): start discovery, resume a saved cast."""
-    global _backend, _target, _last_cast
+    global _backend, _target, _last_cast, _start_problem, _started_at
     if not config.INTEGRATIONS or _backend is not None:
         return
     try:
         _backend = _Pychromecast()
     except ImportError:
+        _start_problem = 'missing'
         print('Chromecast table display unavailable: pychromecast is not installed.')
         return
+    except Exception as exc:
+        _start_problem = str(exc) or exc.__class__.__name__
+        print('Chromecast table display not started: %s' % exc)
+        return
+    _started_at = time.monotonic()
+    print('table cast: looking for Chromecasts on the network')
     with _lock:
         _target = _load()
     if _target:

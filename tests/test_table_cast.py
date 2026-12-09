@@ -38,6 +38,9 @@ class FakeBackend:
     def host_of(self, uuid):
         return next((d['host'] for d in self.devs if d['uuid'] == uuid), None)
 
+    def everything(self):
+        return [(d['name'], 'cast') for d in self.devs] + getattr(self, 'extra', [])
+
 
 class Clock:
     def __init__(self):
@@ -60,6 +63,8 @@ def tv(monkeypatch, tmp_path):
     monkeypatch.setattr(tc, '_seen', {})
     monkeypatch.setattr(tc, '_our_apps', {tc.APP_DASHCAST})
     monkeypatch.setattr(tc, '_ensure_watcher', lambda: None)
+    monkeypatch.setattr(tc, '_start_problem', None)
+    monkeypatch.setattr(tc, '_started_at', None)
     monkeypatch.setattr(tc, '_lan_ip_towards', lambda host: '192.168.1.10')
     monkeypatch.setattr(tc, '_token', lambda: 'a' * 32)
     monkeypatch.setattr(tc, 'time', clock)
@@ -266,3 +271,38 @@ def test_start_without_pychromecast_keeps_going(tv, monkeypatch):
 def test_garbled_saved_file_is_ignored(tv, tmp_path):
     (tmp_path / 'table_cast.json').write_text('{nope')
     assert tc._load() is None
+
+
+# ── what the DM's Table block says ───────────────────────────────────────────
+
+def test_status_ready_counts_video_devices(tv):
+    assert tc.discovery_status() == {'state': 'ready', 'count': 1, 'others': [], 'detail': ''}
+
+
+def test_status_searching_then_none_found(tv):
+    tv.devs = []
+    tv.extra = [('Kitchen speaker', 'audio')]
+    tc._started_at = tv.clock.now
+    assert tc.discovery_status()['state'] == 'searching'
+    tv.clock.now += tc.SEARCH_S + 1
+    st = tc.discovery_status()
+    assert st['state'] == 'none' and st['others'] == ['Kitchen speaker']
+
+
+def test_status_not_installed(tv, monkeypatch):
+    monkeypatch.setattr(tc, '_backend', None)
+    monkeypatch.setattr(tc, '_Pychromecast', lambda: (_ for _ in ()).throw(ImportError('x')))
+    tc.start()
+    assert tc.discovery_status()['state'] == 'missing'
+
+
+def test_status_start_error_is_shown(tv, monkeypatch):
+    monkeypatch.setattr(tc, '_backend', None)
+    monkeypatch.setattr(tc, '_Pychromecast', lambda: (_ for _ in ()).throw(OSError('no multicast')))
+    tc.start()
+    assert tc.discovery_status() == {'state': 'error', 'count': 0, 'others': [], 'detail': 'no multicast'}
+
+
+def test_status_off_on_a_dev_instance(tv, monkeypatch):
+    monkeypatch.setattr(config, 'INTEGRATIONS', False)
+    assert tc.discovery_status()['state'] == 'off'

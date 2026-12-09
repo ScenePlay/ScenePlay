@@ -38,6 +38,7 @@ export function mountTableControl(ctx, d) {
   render(box, html`<div class="sidebar-section-title mt-3">Table</div>
     <label class="fx-label mb-0" for="tbl-target" style="font-size:.72rem;">Show table on</label>
     <select id="tbl-target" class="form-select form-select-sm mb-1" style="font-size:.75rem;"><option value="local">This machine</option></select>
+    <div id="tbl-cast" class="small text-muted mb-1" style="display:none;font-size:.68rem;"></div>
     <div class="d-flex gap-1 mb-1"><button type="button" id="tbl-open" class="btn btn-sm btn-outline-secondary flex-fill py-0" title="Open the table display full-screen on the chosen machine">Open</button><button type="button" id="tbl-close" class="btn btn-sm btn-outline-secondary flex-fill py-0" title="Close the table display on the chosen machine">Close</button></div>
     <div id="tbl-status" class="small text-muted mb-1" style="font-size:.7rem;">Not open</div>
     <div id="tbl-inactive" class="small mb-1" style="display:none;font-size:.7rem;color:var(--ttrpg-accent);">${NOT_ACTIVE}</div>
@@ -98,6 +99,21 @@ export function mountTableControl(ctx, d) {
     }
     bar.style.display = in3d && !off ? 'flex' : 'none';
     if (off && follow) setFollow(false);
+  }
+
+  // Why a TV is (not) in the list: Chromecast discovery runs on the box.
+  function paintCast(c) {
+    const el = $('tbl-cast');
+    const others = c && Array.isArray(c.others) && c.others.length ? ' (found only: ' + c.others.join(', ') + ' — speakers or groups cannot show the table)' : '';
+    const text = !c ? '' : {
+      missing: 'Chromecast: support is not installed on this box — run Utilities → Software Update.',
+      error: 'Chromecast: could not start (' + (c.detail || 'unknown error') + ').',
+      searching: 'Chromecast: searching the network…',
+      none: 'Chromecast: none found on this network' + others + '. The TV must be on the same Wi-Fi as this box.',
+      ready: 'Chromecast: ' + c.count + ' found — pick it in the list above.',
+    }[c.state] || '';
+    el.textContent = text;
+    el.style.display = text ? '' : 'none';
   }
 
   function paintStatus() {
@@ -213,6 +229,7 @@ export function mountTableControl(ctx, d) {
       if (dead || !r) return;
       displays = Array.isArray(r.displays) ? r.displays : [];
       openOn = r.open_on || null;
+      paintCast(r.cast);
       const keep = sel.value;
       const ids = displays.map(x => x.id).join('\n');
       if (sel.dataset.ids !== ids) {

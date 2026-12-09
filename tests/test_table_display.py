@@ -1039,10 +1039,13 @@ def cast_stub(monkeypatch):
     return calls
 
 
-def test_displays_list_chromecasts_last(client, dm_token, launcher_stub, cast_stub):
+def test_displays_list_chromecasts_last(client, dm_token, launcher_stub, cast_stub, monkeypatch):
+    status = {'state': 'ready', 'count': 1, 'others': [], 'detail': ''}
+    monkeypatch.setattr(_tc, 'discovery_status', lambda: status)
     body = client.get('/ttrpg/table/displays', headers=auth(dm_token)).json()
     assert body['displays'][0] == {'id': 'local', 'label': 'This machine'}
     assert body['displays'][-1] == {'id': _CAST, 'label': 'Living Room TV (Chromecast)'}
+    assert body['cast'] == status
 
 
 def test_open_and_close_on_a_chromecast(client, dm_token, launcher_stub, cast_stub):

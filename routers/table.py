@@ -477,7 +477,7 @@ def displays(user=Depends(require_dm)):
     out = [{'id': 'local', 'label': 'This machine'}]
     out += [{'id': ip, 'label': label} for ip, label in _remote_boxes().items()]
     out += table_cast.devices()
-    return {'displays': out, 'open_on': current}
+    return {'displays': out, 'open_on': current, 'cast': table_cast.discovery_status()}
 
 
 def _remote_call(target, action):
