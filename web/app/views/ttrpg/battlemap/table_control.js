@@ -12,6 +12,13 @@ const FOLLOW_MS = 250;     // at most one follow post per 250 ms, plus a trailin
 const TICK_MS = 5000;      // re-check active map / open state / current view
 const NOT_ACTIVE = 'Activate this map to use the table display';
 const POSE_MS = 250;       // how often Follow me looks at the 3D camera
+const PAUSED = 'Follow me paused — this is not the active map';
+// Follow me is a choice the DM keeps until they untick it (or pick Auto / Whole / Blank):
+// it survives 2D <-> 3D, moving between maps and a reload, per browser tab. It only
+// sends while this page shows the active map.
+const FOLLOW_KEY = 'sp.table.follow';
+function loadFollow() { try { return sessionStorage.getItem(FOLLOW_KEY) === '1'; } catch (e) { return false; } }
+function saveFollow(on) { try { sessionStorage.setItem(FOLLOW_KEY, on ? '1' : '0'); } catch (e) { /* private mode */ } }
 
 export function mountTableControl(ctx, d) {
   const sidebar = document.getElementById('sidebar');
@@ -25,7 +32,8 @@ export function mountTableControl(ctx, d) {
   let dead = false;
   let active = !!(d.bm.is_active && d.sess && d.sess.status === 'active');   // re-checked against the server
   let in3d = false;
-  let follow = false;
+  let follow = loadFollow();
+  let followWarned = false;   // one toast per run of failed follow sends
   let lastPost = 0, followTimer = null;
   let ticket = 0, applied = 0;   // each read / post takes a ticket; an older reply never overwrites a newer one
   let tokenPath = null;
@@ -91,14 +99,17 @@ export function mountTableControl(ctx, d) {
   for (const id of VIEW_IDS) $(id).dataset.title = $(id).title;
   function paint() {
     const off = !active;
-    $('tbl-inactive').style.display = off ? '' : 'none';
+    const note = $('tbl-inactive');
+    note.textContent = follow ? PAUSED : NOT_ACTIVE;
+    note.style.display = off ? '' : 'none';
     for (const id of VIEW_IDS) {
-      const el = id === 'tbl-follow-label' ? followBox : $(id);
-      el.disabled = off;
-      $(id).title = off ? NOT_ACTIVE : $(id).dataset.title;
+      // Follow me stays usable off the active map: it waits there, and can still be unticked.
+      if (id !== 'tbl-follow-label') $(id).disabled = off;
+      $(id).title = !off ? $(id).dataset.title : id === 'tbl-follow-label' && follow ? PAUSED : NOT_ACTIVE;
     }
-    bar.style.display = in3d && !off ? 'flex' : 'none';
-    if (off && follow) setFollow(false);
+    bar.style.display = in3d ? 'flex' : 'none';
+    bar.querySelector('#tbl-3d-send').disabled = off;
+    bar.title = off ? (follow ? PAUSED : NOT_ACTIVE) : '';
   }
 
   // Why a TV is (not) in the list: Chromecast discovery runs on the box.
@@ -149,34 +160,46 @@ export function mountTableControl(ctx, d) {
     const t = ++ticket;
     try {
       const rec = await api.post(BASE + '/view', body, { quiet: true });
+      if (isFollow) followWarned = false;
       if (!dead) showView(rec, t);
     } catch (e) {
       if (dead) return;
       if (e instanceof ApiError && e.code === 'not_active_map') { active = false; paint(); }
-      if (isFollow) setFollow(false);
+      // A failed follow send keeps Follow me on: the next move tries again. Say so once.
+      if (isFollow) { if (followWarned) return; followWarned = true; }
       toast.error(e.message || 'The table did not take that view.');
     }
   }
 
   // ── follow me ──────────────────────────────────────────────────────────────────
   function followNow() {
-    if (!follow || dead) return;
+    if (!follow || !active || dead) return;
     const wait = FOLLOW_MS - (Date.now() - lastPost);
     if (wait <= 0) { lastPost = Date.now(); postView('rect', true); return; }
     if (!followTimer) followTimer = setTimeout(() => { followTimer = null; followNow(); }, wait);
   }
-  function setFollow(on) {
+  // Send the current view at once (2D area, or the 3D camera once it is ready).
+  function followAfresh() {
+    lastPose = ''; lastPost = 0;
+    if (followTimer) { clearTimeout(followTimer); followTimer = null; }
+    followNow();
+  }
+  // remember=false only when the page goes away: the choice itself is kept.
+  function setFollow(on, remember = true) {
     follow = !!on;
+    if (remember) saveFollow(follow);
     followBox.checked = follow; barFollow.checked = follow;
+    followWarned = false;
     if (!follow && followTimer) { clearTimeout(followTimer); followTimer = null; }
     lastPose = '';
+    paint();
     if (follow) followNow();
   }
   // In 3D nothing scrolls: look at the camera a few times a second and send it
   // when it has moved.
   let lastPose = '';
   const poseTick = setInterval(() => {
-    if (!follow || !in3d || dead || document.hidden) return;
+    if (!follow || !active || !in3d || dead || document.hidden) return;
     const p = pose3d();
     if (!p) return;
     const sig = [p.x, p.y, p.z, p.yaw, p.pitch].map(n => n.toFixed(3)).join(',');
@@ -195,13 +218,14 @@ export function mountTableControl(ctx, d) {
   }
 
   // ── 3D: the same two controls, mirrored into the 3D view's top bar ───────────────
-  // (the 3D view covers the whole page, sidebar included). Switching between 2D
-  // and 3D ends Follow me: the next Send says which of the two the table shows.
+  // (the 3D view covers the whole page, sidebar included). Follow me carries across
+  // the switch: the table moves to the 3D camera as soon as it is ready, and back to
+  // the 2D area when 3D closes. A plain Send still says which of the two it shows.
   const overlay = document.getElementById('bm3d-overlay');
   if (overlay && window.MutationObserver) {
     const mo = new MutationObserver(() => {
       const now = overlay.style.display !== 'none';
-      if (now !== in3d) { in3d = now; if (follow) setFollow(false); paint(); }
+      if (now !== in3d) { in3d = now; paint(); if (follow) followAfresh(); }
     });
     mo.observe(overlay, { attributes: true, attributeFilter: ['style'] });
     offs.push(() => mo.disconnect());
@@ -220,7 +244,7 @@ export function mountTableControl(ctx, d) {
       const r = await api.get('/api/v1/battlemap/active', { quiet: true });
       if (dead) return;
       const now = !!r && r.map_id === mapId;
-      if (now !== active) { active = now; paint(); }
+      if (now !== active) { active = now; paint(); if (active && follow) followAfresh(); }
     } catch (e) { /* keep the last answer */ }
   }
   async function loadDisplays() {
@@ -260,7 +284,7 @@ export function mountTableControl(ctx, d) {
       readView();
     } catch (e) { $('tbl-link').placeholder = 'Link unavailable'; }
   }
-  const tick = setInterval(() => { if (!document.hidden) { checkActive(); loadDisplays(); if (!follow) readView(); } }, TICK_MS);
+  const tick = setInterval(() => { if (!document.hidden) { checkActive(); loadDisplays(); if (!follow || !active) readView(); } }, TICK_MS);
   offs.push(() => clearInterval(tick));
 
   // ── buttons ────────────────────────────────────────────────────────────────────
@@ -302,13 +326,13 @@ export function mountTableControl(ctx, d) {
     offs.push(() => { sb.removeEventListener('click', send3); barFollow.removeEventListener('change', fol3); });
   }
 
-  paint();
+  setFollow(follow, false);   // ticks the boxes; a kept Follow me resumes here if this is the active map
   checkActive();
   loadDisplays();
   loadLink();
 
   return function dispose() {
-    setFollow(false);
+    setFollow(false, false);
     dead = true;
     offs.forEach(fn => { try { fn(); } catch (e) { /* already gone */ } });
     frame.remove();
