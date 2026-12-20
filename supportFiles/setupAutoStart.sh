@@ -53,3 +53,8 @@ sudo systemctl start nginx
 #Wi-Fi fallback hotspot (Raspberry Pi + NetworkManager only; the script
 # checks both and skips with a message otherwise)
 sudo bash ~/ScenePlay/supportFiles/setupNetwatch.sh
+
+#At least 1 GB of zram swap, so a small Pi (Zero, Pi 3) cannot run out of swap
+# and reset itself (only ever raises it; skips with a message where the
+# default is already big enough or rpi-swap is not in use)
+sudo bash ~/ScenePlay/supportFiles/setupSwap.sh

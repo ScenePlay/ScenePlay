@@ -179,6 +179,7 @@ class TestSetupSteps:
         names = [n for n, _ in app_update.pending_setup()]
         assert names == ['requirements.txt'] + [n for n, _ in app_update.SETUP_STEPS]
         assert 'setupNetwatch.sh' in names
+        assert 'setupSwap.sh' in names
 
     def test_ran_steps_are_recorded_and_not_rerun(self, monkeypatch, tmp_path):
         calls = self._patch(monkeypatch, tmp_path)

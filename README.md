@@ -583,6 +583,12 @@ Layout, briefly:
   backup zip) on an older install — the nginx upload cap needs lifting once:
   `sudo bash ~/ScenePlay/supportFiles/fixNginxUploadSize.sh`. New installs
   already have it.
+- **A Pi Zero 2 W / Pi 3 restarts itself, LEDs left frozen on their last frame**
+  — the box ran out of swap (the desktop's daily update check was the usual
+  trigger). The swap setup raises the swap cap to 1 GB on any Raspberry Pi
+  with less than 1 GB of RAM (bigger boxes already have more and are left
+  alone); the updater and installer run it, or by hand:
+  `sudo bash ~/ScenePlay/supportFiles/setupSwap.sh`, then restart the box.
 - **No music in OBS from a Windows server** (or the music vanished from the
   server's own speakers) — Windows needs a virtual cable and a one-time
   "Listen to this device" tick; the full chain and a meter-by-meter

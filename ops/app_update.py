@@ -303,6 +303,7 @@ def _pip_install():
 SETUP_STEPS = (
     ('fixNginxUploadSize.sh', 'nginx upload-size fix'),
     ('setupNetwatch.sh', 'Wi-Fi fallback hotspot setup'),
+    ('setupSwap.sh', 'swap size setup (at least 1 GB on a Raspberry Pi)'),
 )
 
 _setup_lock = threading.Lock()
